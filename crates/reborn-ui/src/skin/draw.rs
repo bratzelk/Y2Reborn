@@ -43,6 +43,10 @@ pub(crate) struct Scene<'a> {
     /// same row may use the room up to it (a long value, such as the song Up
     /// Next names, is not cut to its box when the label leaves room; #60).
     pub label_end: std::cell::Cell<Option<f32>>,
+    /// The screen's row count, counted once for the layout: `empty` (up to six times in a bundled
+    /// list layout), `{position}` and the list each asked, and a list made from a page (Home,
+    /// the stations) was made again each time.
+    pub rows: std::cell::OnceCell<usize>,
 }
 
 /// A sheet or dialog: its copy, choices and focus.
@@ -118,7 +122,8 @@ impl Scene<'_> {
             Flag::Empty => self.row_count() == 0,
             Flag::Error => self.message.is_some_and(|(_, e)| e),
             Flag::Danger => self.sheet.as_ref().is_some_and(|s| s.danger),
-            Flag::Eq => s.eq_enabled,
+            // A headphone profile too, as playback and Reborn's own Now Playing.
+            Flag::Eq => s.active_eq().is_some(),
             Flag::Gapless => s.gapless_enabled,
             Flag::Crossfade => s.crossfade_ms > 0,
             Flag::Normalise => s.replay_gain != reborn_core::ReplayGainMode::Off,
@@ -130,11 +135,7 @@ impl Scene<'_> {
             Flag::Favorite => m
                 .current()
                 .filter(|t| !t.is_radio())
-                .and_then(|t| {
-                    self.tracks
-                        .iter()
-                        .position(|x| x.id == t.id && x.source_id == t.source_id)
-                })
+                .and_then(|_| self.ui.current_index(m, self.tracks))
                 .is_some_and(|i| self.ui.is_favorite_track(m, self.tracks, i)),
             Flag::HasBody => !self.text(Var::PageBody, None).is_empty(),
             Flag::HasTitle => !screen_title(m).is_empty(),
@@ -272,7 +273,7 @@ impl Scene<'_> {
                 .unwrap_or_default(),
             Var::Clock => self.ui.clock(m).unwrap_or_default(),
             Var::Date => self.ui.date(m).unwrap_or_default(),
-            Var::Position => match self.ui.row_count(m, self.tracks) {
+            Var::Position => match self.row_count() {
                 0 => String::new(),
                 count => format!("{} of {count}", m.navigation.focus.min(count - 1) + 1),
             },
@@ -384,7 +385,9 @@ impl Scene<'_> {
     }
 
     fn row_count(&self) -> usize {
-        self.ui.row_count(self.m, self.tracks)
+        *self
+            .rows
+            .get_or_init(|| self.ui.row_count(self.m, self.tracks))
     }
 
     /// Items of a list window: `(items, total, focus, first index shown)`; with `pad`, up to that
@@ -849,46 +852,6 @@ fn fill_picture(
     }
 }
 
-/// How many of `list`'s first nodes are the highlight (shapes and pictures), and whether the node
-/// after them is a group (a `part`) whose own leading shapes belong to it too.
-fn highlight(list: &[Node]) -> (usize, bool) {
-    let lead = list
-        .iter()
-        .take_while(|n| {
-            n.turn.is_none()
-                && matches!(
-                    n.el,
-                    El::Rect { .. } | El::Gradient { .. } | El::Picture { .. }
-                )
-        })
-        .count();
-    let group = lead == 0
-        && list
-            .first()
-            .is_some_and(|n| n.turn.is_none() && matches!(n.el, El::Group { .. }));
-    (lead, group)
-}
-
-/// A focused row in two passes: its highlight (`first`), then everything else, at the same place.
-fn split(c: &mut Canvas, s: &Scene, list: &[Node], ox: f32, oy: f32, row: &Row, first: bool) {
-    let (lead, group) = highlight(list);
-    if group {
-        let node = &list[0];
-        if s.when(node, Some(row)) {
-            if let El::Group { dx, dy, children } = &node.el {
-                split(c, s, children, ox + dx, oy + dy, row, first);
-            }
-        }
-        if !first {
-            nodes(c, s, &list[1..], ox, oy, Some(row));
-        }
-    } else if first {
-        nodes(c, s, &list[..lead], ox, oy, Some(row));
-    } else {
-        nodes(c, s, &list[lead..], ox, oy, Some(row));
-    }
-}
-
 /// A list's scrollbar: its track and a thumb for the `rows` shown of `count` from `start`.
 fn scrollbar(
     c: &mut Canvas,
@@ -1162,7 +1125,7 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
             focused,
             scroll,
         } => {
-            // Rows glide (#114): one more on each side to slide in, and the highlight on its own.
+            // Rows glide (#114): one more on each side to slide in; the focused row stays whole.
             let glide = s.ui.ui_motion && *source != ListSource::Facts;
             let ((items, count, focus, start), from) = s.padded(*source, *rows, usize::from(glide));
             let b = at(*b, ox, oy);
@@ -1181,23 +1144,19 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
                 let y = b.y + (index as f32 - start as f32) * row_h;
                 let mark = c.draw.len();
                 s.label_end.set(None);
-                if r.focused && glide {
-                    // The highlight: the focused row's leading shapes and pictures (inside a
-                    // leading part or group too), drawn first and marked to glide on its own.
-                    split(c, s, focused, b.x, y, &r, true);
-                    let end = c.draw.len();
-                    if end > mark {
-                        c.mark_moving(Moving::Focus {
-                            start: mark,
-                            end,
-                            y,
-                            layer,
-                        });
-                    }
-                    split(c, s, focused, b.x, y, &r, false);
-                } else {
-                    let template = if r.focused { focused } else { plain };
-                    nodes(c, s, template, b.x, y, Some(&r));
+                let template = if r.focused { focused } else { plain };
+                nodes(c, s, template, b.x, y, Some(&r));
+                // The focused row moves as one: its highlight and its text are never apart
+                // (9.3.44 glided the highlight alone, so the old row looked still selected and the
+                // new row's light text sat on the plain background). It keeps still while the
+                // other rows scroll past.
+                if r.focused && glide && c.draw.len() > mark {
+                    c.mark_moving(Moving::Focus {
+                        start: mark,
+                        end: c.draw.len(),
+                        y,
+                        layer,
+                    });
                 }
                 if r.focused && c.draw.len() > mark {
                     c.mark_focus(mark);
@@ -1211,6 +1170,7 @@ fn element(c: &mut Canvas, s: &Scene, el: &El, ox: f32, oy: f32, row: Option<&Ro
                     bottom: b.y + *rows as f32 * row_h,
                     row_h: *row_h,
                     first: start,
+                    layer,
                 });
             }
             if let Some(sc) = scroll.as_ref().filter(|_| count > *rows) {
@@ -1319,7 +1279,12 @@ pub(crate) fn draw_layout(c: &mut Canvas, s: &Scene, layout: &[Node]) {
 /// The greys come from the theme, so a new value there stays recoloured
 /// (9.2.3's brighter greys were not, and stayed light on light skins, Y2Reborn #76).
 pub(crate) fn remap(c: &mut Canvas, start: usize, p: &Palette, accent: u32) {
-    let table: [(u32, u32); 16] = [
+    // A colour's opacity in the skin: its own, times its role's.
+    let opacity = |a: u32, to: u32| (a * (to & 0xFF) + 127) / 255;
+    // The focus row's glass as the skin paints it, over its background: what is under the
+    // corners of a round artist picture on that row (`components::round_cover`).
+    let focus = opacity(components::FOCUS_FILL & 0xFF, p.glass) as f32 / 255.;
+    let table: [(u32, u32); 17] = [
         (0x06070A, p.bg),
         (0x000000, p.scrim),
         (0xF6F6F8, p.text),
@@ -1336,6 +1301,10 @@ pub(crate) fn remap(c: &mut Canvas, start: usize, p: &Palette, accent: u32) {
         (0xFF7864, p.danger),
         (0x3CC878, p.success),
         (0xFFBE3C, p.warning),
+        (
+            components::FOCUS_OVER_BG >> 8,
+            crate::theme::mix(p.bg, p.glass, focus),
+        ),
     ];
     let default_accent = color::ACCENT >> 8;
     let map = |c: u32| -> u32 {
@@ -1351,7 +1320,7 @@ pub(crate) fn remap(c: &mut Canvas, start: usize, p: &Palette, accent: u32) {
                 .map(|(_, to)| *to)
         };
         match to {
-            Some(to) => (to & 0xFFFF_FF00) | ((a * (to & 0xFF) + 127) / 255),
+            Some(to) => (to & 0xFFFF_FF00) | opacity(a, to),
             None => c,
         }
     };

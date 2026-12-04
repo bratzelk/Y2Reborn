@@ -136,9 +136,7 @@ pub fn now_playing(
             x += components::tag(c, x, info_cy, &label, accent) + 8.;
         }
         // Favorites' heart for the song playing.
-        let index = tracks
-            .iter()
-            .position(|x| x.id == t.id && x.source_id == t.source_id);
+        let index = ui.current_index(m, tracks);
         if index.is_some_and(|i| ui.is_favorite_track(m, tracks, i)) {
             c.icon(Icon::HeartOn, x + 9., info_cy, 17., 0xFF5A7AFF);
         }
@@ -333,7 +331,9 @@ fn status_icons(c: &mut Canvas, m: &AppModel, x: f32, cy: f32, accent: u32) {
     if s.crossfade_ms > 0 {
         icons.push(Icon::Crossfade);
     }
-    if s.eq_enabled {
+    // As playback filters the sound: an imported headphone profile is on
+    // with the five bands off.
+    if s.active_eq().is_some() {
         icons.push(Icon::Eq);
     }
     if s.replay_gain != reborn_core::ReplayGainMode::Off {

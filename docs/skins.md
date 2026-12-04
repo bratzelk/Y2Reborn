@@ -28,9 +28,9 @@ end lists everything a skin can use.
 2. Make a folder named **`Skins`** on **Internal Storage** or on the **SD card**, if there isn't one yet.
 3. Copy the skin's folder into it, so that its `skin.json` ends up at, for example,
    `Internal Storage/Skins/Ember/skin.json`.
-4. On the player: **Settings → Skin**, then pick it. It applies at once and is remembered.
+4. On the player: **Settings → Display & Skin → Skin**, then pick it. It applies at once and is remembered.
 
-The Skin list is read again every time you open it, so after changing `skin.json` just open **Settings → Skin**
+The Skin list is read again every time you open it, so after changing `skin.json` just open **Settings → Display & Skin → Skin**
 again and pick your skin once more to see the change. A skin with a problem shows greyed out with the reason;
 see [When something goes wrong](#when-something-goes-wrong).
 
@@ -309,10 +309,9 @@ whole screen (Cover Flow, the equalizer, the keyboard), `status` for Reborn's cl
 (Poster). `"recolor": false` keeps Reborn's own colours (Console's equalizer). Draw your own title bar over a
 `screen` part, with an opaque background so Reborn's title doesn't show through.
 
-**Lists that glide.** Rows slide from one to the next by themselves. Your highlight slides with the focus if
-it comes first in `focused` (or first in the part `focused` names): the leading `rect`, `gradient` and `image`
-elements are the highlight, everything after them is drawn at the new row at once. Every shipped skin is built
-that way.
+**Lists that glide.** Rows slide by themselves when the list scrolls. The focused row is drawn whole at the new
+row at once, highlight and text together, and keeps still while the other rows slide past it, so a light text on
+your highlight never shows on the plain background. Nothing to do in your skin.
 
 **Things that move.** A sprite sheet (`"frames"`, `"fps"`) loops while it shows; give it `"if": "playing"` so
 it rests with the music. Cassette turns its reels, Terminal blinks its cursor, Pixel Quest bobs the arrow under
@@ -363,13 +362,12 @@ practice for every skin, because without them a listener misses something Reborn
 - [ ] **Cover shape:** `"cover_shape": "rounded"` or `"square"`, matching your Now Playing cover.
 
 Also worth checking: an empty list (`"if": "empty"` with `{empty_title}` and `{empty_body}`), the volume overlay
-(`volume`), menus that slide up (`sheet`) and questions (`dialog`), and that your highlight comes first in
-`focused` so it glides ([lists that glide](#recipes-for-a-completely-different-look)). A skin that leaves them out gets Reborn's, in
+(`volume`), menus that slide up (`sheet`) and questions (`dialog`) ([lists that glide](#recipes-for-a-completely-different-look)). A skin that leaves them out gets Reborn's, in
 its colours, which is fine.
 
 ## Testing your skin
 
-**On the player:** copy the folder into `Skins`, open **Settings → Skin** and pick it. After each change, copy
+**On the player:** copy the folder into `Skins`, open **Settings → Display & Skin → Skin** and pick it. After each change, copy
 `skin.json` again and pick the skin again. A skin with a mistake is greyed out with the reason.
 
 **On a computer** (for people comfortable with a terminal): Reborn's preview draws every screen in your skin,
@@ -396,7 +394,7 @@ python3 tools/preview/render_previews.py out/preview
 ## When something goes wrong
 
 Reborn checks a skin when you pick it and names the first problem and where it is. The skin is then greyed out in
-**Settings → Skin** and the player keeps its current look. If a chosen skin disappears (the SD card was taken out),
+**Settings → Display & Skin → Skin** and the player keeps its current look. If a chosen skin disappears (the SD card was taken out),
 Reborn uses its own look until the skin is back.
 
 | The message says | What to do |
@@ -465,9 +463,10 @@ cannot be a palette name.
 ### Fonts
 
 Your fonts: `"name": { "file": "fonts/….ttf", "size": 17 }` (TrueType or OpenType, size 8 to 72 pixels, at most
-8 fonts of 8 MB each). Each covers Latin letters with accents. Cyrillic, then Greek, then the further Latin
-letters (Vietnamese) come from your font too when it has them and the texture still has room once all pictures and
-fonts are in; each goes in whole or not at all, so a word never mixes two fonts. Characters a font lacks (Chinese,
+8 fonts of 8 MB each). Each covers Latin letters with accents. Cyrillic (the letters Russian, Ukrainian, Belarusian,
+Bulgarian, Serbian and Macedonian use), then Greek, then the rarer Cyrillic letters, then the further Latin letters
+(Vietnamese) come from your font too when it has them and the texture still has room once all pictures and fonts are
+in, the smallest fonts first; each goes in whole or not at all, so a word never mixes two fonts. Characters a font lacks (Chinese,
 Japanese, Korean, symbols, emoji, emoji sequences such as flags) come from Reborn's fonts. `"charset": "ascii"` keeps only plain ASCII, which saves room for very large sizes.
 
 Reborn's fonts, usable by name in any skin:
@@ -543,10 +542,9 @@ row, a `group` or a `part` they count from that row's or group's corner.
 a `group` or `part` turns about its `x y`). Text, pictures, covers and bars turn with it, for a tilted label or a
 record at an angle. Round covers keep their corners in `bg`, so put them on a plain background.
 
-**Lists glide** from row to row as Reborn's own do: the rows slide, and the focused row's leading `rect`,
-`gradient` and `image` elements (its highlight) slide to the new row on their own. Keep the highlight first in
-`focused`. Rows show only whole while they slide, so nothing slides over your title bar. Listeners who prefer
-rows that jump turn **Settings › Customize › Browsing › Smooth Scrolling** off.
+**Lists glide** when they scroll: the rows slide, and the focused row (highlight and text) lands at once and
+keeps still while they pass. Rows show only whole while they slide, so nothing slides over your title bar. Listeners who prefer
+rows that jump turn **Settings › Display & Skin › Smooth Scrolling** off.
 
 ### Text values
 

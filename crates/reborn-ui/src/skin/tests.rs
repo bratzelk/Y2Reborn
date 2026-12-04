@@ -277,6 +277,35 @@ fn strict_validation_names_the_problem() {
 }
 
 #[test]
+fn the_indicators_own_fields_are_refused_on_other_elements() {
+    // Loading is strict: "gap", "dim" and "charge" belong to "indicators" alone, and a skin that
+    // names one on a text is told so, as with any other field in the wrong place.
+    for field in [r#""gap": 4"#, r#""dim": "text""#, r#""charge": "accent""#] {
+        let screens =
+            format!(r#"{{"list": [{{"type": "text", "w": 1, "h": 1, "text": "x", {field}}}]}}"#);
+        let error = compile_test(&screens).expect_err(&screens);
+        let name = field.split('"').nth(1).unwrap_or_default();
+        assert!(
+            error.contains(&format!("\"text\" has no field \"{name}\"")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_slice_wider_than_any_picture_is_refused_on_loading() {
+    // The insets are 16-bit: 65535 + 2 must not wrap round to 1 and pass as leaving a middle,
+    // nor stop the loading on an overflow.
+    for slice in ["[65535, 0, 2, 0]", "[0, 65535, 0, 2]"] {
+        let screens = format!(
+            r#"{{"list": [{{"type": "image", "w": 9, "h": 9, "image": "bar", "slice": {slice}}}]}}"#
+        );
+        let error = compile_test(&screens).expect_err(&screens);
+        assert!(error.contains("leaves no middle"), "{error}");
+    }
+}
+
+#[test]
 fn files_are_named_inside_the_skin_and_within_limits() {
     for (file, needle) in [
         ("../outside.png", "must be a path inside"),
@@ -507,6 +536,36 @@ fn every_theme_grey_takes_the_skins_colour() {
     assert_eq!(got, [p.text, p.muted, p.dim]);
 }
 
+/// Round artist pictures (Artists, Search) mask their corners in the colour of what is under
+/// them; on the focus row, in a skin that leaves the screen to Reborn, that is the skin's glass
+/// over its background, not Reborn's own dark grey.
+#[test]
+fn round_artist_pictures_take_the_skins_focus_row_at_their_corners() {
+    use crate::components::{FOCUS_FILL, FOCUS_OVER_BG};
+    let corners = |p: &super::Palette| {
+        let mut c = crate::canvas::Canvas::default();
+        for colour in [FOCUS_FILL, FOCUS_OVER_BG] {
+            c.draw
+                .push(reborn_graphics::Quad::rect(0., 0., 1., 1., colour));
+        }
+        remap(&mut c, 0, p, 0x2A69_D2FF);
+        let row = c.draw[0].color;
+        let over = theme::mix(p.bg, row, (row & 0xFF) as f32 / 255.);
+        (c.draw[1].color, over)
+    };
+    let (corner, row) = corners(&super::Palette {
+        bg: 0xFFE4_EFFF,
+        glass: 0x6B24_50FF,
+        ..super::Palette::default()
+    });
+    assert_eq!(corner, row);
+    // Reborn's own palette keeps Reborn's own colour.
+    assert_eq!(
+        corners(&super::Palette::default()),
+        (FOCUS_OVER_BG, FOCUS_OVER_BG)
+    );
+}
+
 #[test]
 fn without_a_skin_nothing_changes() {
     let ui = Ui::default();
@@ -536,10 +595,10 @@ fn the_picker_lists_skins_and_selecting_one_asks_for_it() {
         ..Default::default()
     };
     let tracks = library(1);
-    // Beta 7.5: Skin is a place of Settings itself, no longer in Display.
-    let mut m = model(Screen::SettingsDisplay);
+    // Settings v2: Skin is on Display & Skin, no longer a place of Settings itself.
+    let mut m = model(Screen::Settings);
     assert!(!ui.rows(&m, &tracks).iter().any(|r| r.key == "theme"));
-    m.screen = Screen::Settings;
+    m.screen = Screen::SettingsDisplay;
     let rows = ui.rows(&m, &tracks);
     let theme_row = rows
         .iter()
@@ -679,6 +738,64 @@ fn skins_say_when_the_sleep_timer_runs() {
             "a shipped skin without the timer"
         );
     }
+}
+
+#[test]
+fn a_skins_heart_follows_the_song_playing_and_the_library() {
+    // Every shipped skin shows its heart with `"if": "favorite"`, asked on every Now Playing
+    // frame. The same id under another source (a card read under an earlier id) is another
+    // song.
+    let screens = r##"{"now_playing": [
+  {"type": "text", "if": "favorite", "x": 0, "y": 300, "w": 480, "h": 30, "text": "Loved"}
+]}"##;
+    let mut ui = skinned(compile_test(screens).unwrap());
+    ui.playlists
+        .set_lists(vec![reborn_core::playlist::Playlist {
+            path: "/data/music/Playlists/Favorites.m3u8".into(),
+            name: "Favorites".into(),
+            entries: vec![reborn_core::playlist::PlaylistEntry {
+                location: "../a/2.flac".into(),
+                ..Default::default()
+            }],
+            stamp: (1, 1),
+            ..Default::default()
+        }]);
+    let mut tracks = library(4);
+    let mut other = tracks[2].clone();
+    other.source_id = "sd-old".into();
+    other.path = "/media/sd/a/2.flac".into();
+    let mut m = model(Screen::NowPlaying);
+    m.queue = vec![other.clone(), tracks[2].clone(), tracks[1].clone()];
+    tracks.insert(0, other);
+    let loved = |m: &AppModel, tracks: &[Track]| {
+        crate::tests::drawn_text(&ui.draw(m, tracks, false)).contains("Loved")
+    };
+    assert!(!loved(&m, &tracks), "the other copy is not in Favorites");
+    m.queue_position = 1;
+    assert!(loved(&m, &tracks), "this song is");
+    m.queue_position = 2;
+    assert!(!loved(&m, &tracks), "the next one is not");
+    // A library published again in another order: the song is found where it now stands.
+    m.queue_position = 1;
+    let moved: Vec<Track> = tracks.iter().rev().cloned().collect();
+    assert!(loved(&m, &moved));
+}
+
+#[test]
+fn the_eq_flag_is_on_while_a_headphone_profile_plays() {
+    let screens = r##"{"now_playing": [
+  {"type": "text", "if": "eq", "x": 0, "y": 300, "w": 480, "h": 30, "text": "Equalizer"}
+]}"##;
+    let ui = skinned(compile_test(screens).unwrap());
+    let tracks = library(4);
+    let mut m = model(Screen::NowPlaying);
+    m.queue = tracks.clone();
+    let text = |m: &AppModel| crate::tests::drawn_text(&ui.draw(m, &tracks, false));
+    assert!(!text(&m).contains("Equalizer"));
+    let profile = "Filter 1: ON PK Fc 100 Hz Gain 3 dB Q 1\n";
+    m.settings.eq_profile = Some(reborn_core::eq::parse("HD 650", profile).unwrap());
+    m.settings.eq_profile_on = true;
+    assert!(text(&m).contains("Equalizer"), "{}", text(&m));
 }
 
 #[test]
@@ -978,6 +1095,35 @@ fn cover_flow_follows_the_skin_captions_and_cover_shape() {
     assert!(!skinned(shaped("square").unwrap()).round_covers());
     assert!(!shaped("rounded").unwrap().square_covers);
     assert!(shaped("oval").unwrap_err().contains("cover_shape \"oval\""));
+}
+
+#[test]
+fn an_empty_audiobook_shelf_shows_its_empty_state_not_an_empty_cover_flow() {
+    // With Cover Flow on and the card holding the books taken out, Audiobooks takes the empty
+    // state as Albums does (and Reborn's own drawing), not a glide of no covers.
+    let screens = LIST.replacen(
+        '{',
+        r#"{"cover_flow": [{"type": "native", "part": "screen"}], "#,
+        1,
+    );
+    let ui = skinned(compile_test(&screens).unwrap());
+    let skin = ui.skin.as_deref().expect("skinned");
+    let layout = |m: &AppModel, tracks: &[Track]| {
+        crate::screens::skin_layout(skin, &ui, m, tracks).map(|(key, _, _)| key)
+    };
+    let mut books = library(1);
+    books[0].path = "/data/music/Hörbücher/Momo/01.mp3".into();
+    books[0].book = reborn_core::books::is_book(&books[0]);
+    let m = model(Screen::Audiobooks);
+    assert!(crate::cover_flow(&m));
+    assert_eq!(layout(&m, &books), Some("cover_flow"));
+    for screen in [Screen::Albums, Screen::Audiobooks] {
+        assert_ne!(
+            layout(&model(screen), &[]),
+            Some("cover_flow"),
+            "{screen:?}"
+        );
+    }
     for json in SHIPPED {
         assert!(
             json.contains(r#""cover_flow": ["#),
@@ -1340,41 +1486,64 @@ fn a_skin_can_draw_reborns_icons_and_the_missing_cover() {
     assert!(error.contains("unknown icon \"teapot\""), "{error}");
 }
 
-/// Y2Reborn #114: a skin's list glides like Reborn's own (one row more on each side, the
-/// highlight on its own) unless Smooth Scrolling is off.
+/// Y2Reborn #114: a skin's list glides like Reborn's own (one row more on each side) unless
+/// Smooth Scrolling is off. Its focused row lands at once, highlight and light text together: in
+/// 9.3.44 the highlight trailed alone, so the row left looked still selected and the new row's
+/// white text sat on the plain background.
 #[test]
 fn a_skins_list_glides_and_smooth_scrolling_turns_it_off() {
     let tracks = library(30);
     let mut ui = skinned(compile_test(LIST).unwrap());
     ui.ui_motion = true;
     let mut m = model(Screen::Tracks);
-    let accent = 0x2A69_D2FF;
-    let highlight_y = |ui: &mut Ui, m: &AppModel| {
-        let quads = ui.draw(m, &tracks, false);
-        coloured(&quads, accent)
-            .iter()
-            .find(|q| q.w == 480.)
-            .map(|q| q.y)
-            .unwrap()
-    };
-    assert_eq!(highlight_y(&mut ui, &m), 30.);
+    assert_eq!(focused_row(&mut ui, &m, &tracks), (30., 30.));
     ui.action(&mut m, &tracks, reborn_core::Action::NavigateDown);
-    // On its way from the first row to the second.
-    let y = highlight_y(&mut ui, &m);
-    assert!(y < 70., "glides: {y}");
+    assert_eq!(
+        focused_row(&mut ui, &m, &tracks),
+        (70., 70.),
+        "lands at once"
+    );
     // The row below the window is drawn to slide in, hidden while the list rests.
     let quads = ui.draw(&m, &tracks, false);
     assert!(quads
         .iter()
         .any(|q| q.y >= 190. && q.y < 230. && q.color & 0xFF == 0));
-    m.settings.smooth_scrolling = false;
+    // At the last row the list scrolls: the other rows glide, the focused row keeps still.
     ui.action(&mut m, &tracks, reborn_core::Action::NavigateDown);
-    assert_eq!(highlight_y(&mut ui, &m), 110., "jumps");
+    ui.action(&mut m, &tracks, reborn_core::Action::NavigateDown);
+    focused_row(&mut ui, &m, &tracks);
+    ui.action(&mut m, &tracks, reborn_core::Action::NavigateDown);
+    assert_eq!(
+        focused_row(&mut ui, &m, &tracks),
+        (150., 150.),
+        "stays while scrolling"
+    );
+    assert!(ui.motion.settling(), "the rows glide");
+    m.settings.smooth_scrolling = false;
+    ui.action(&mut m, &tracks, reborn_core::Action::NavigateUp);
+    assert_eq!(focused_row(&mut ui, &m, &tracks), (110., 110.), "jumps");
 }
 
-/// The shipped skins keep their focused row in a part (`row_focused`): its leading highlight glides.
+/// The focused row's highlight (the accent rect) and the top of its white text, as drawn now.
+fn focused_row(ui: &mut Ui, m: &AppModel, tracks: &[Track]) -> (f32, f32) {
+    let quads = ui.draw(m, tracks, false);
+    let highlight = coloured(&quads, 0x2A69_D2FF)
+        .iter()
+        .find(|q| q.w == 480.)
+        .map(|q| q.y)
+        .expect("the highlight");
+    let text = coloured(&quads, 0xFFFF_FFFF)
+        .iter()
+        .filter(|q| q.y >= 30. && q.x < 300.)
+        .map(|q| q.y)
+        .fold(f32::MAX, f32::min);
+    // Glyphs sit inside their 40-px row: report the row they are in.
+    (highlight, 30. + ((text - 30.) / 40.).floor() * 40.)
+}
+
+/// The shipped skins keep their focused row in a part (`row_focused`): it lands whole too.
 #[test]
-fn a_highlight_inside_a_part_glides_too() {
+fn a_highlight_inside_a_part_lands_with_its_row() {
     let tracks = library(30);
     let skin = compile_test(
         r##"{"list": [{"type": "list", "x": 0, "y": 30, "w": 480, "rows": 4, "row_height": 40,
@@ -1407,5 +1576,95 @@ fn a_highlight_inside_a_part_glides_too() {
     };
     assert_eq!(y(&mut ui, &m), 30.);
     ui.action(&mut m, &tracks, reborn_core::Action::NavigateDown);
-    assert!(y(&mut ui, &m) < 70., "glides inside the part");
+    assert_eq!(y(&mut ui, &m), 70., "lands with its row");
+}
+
+/// Y2Reborn #237: a hold menu (a skin's sheet list) over a scrolled list glides on its own spring.
+/// Both lists shared one, so the sheet stood still while its highlight moved, its top row went
+/// blank and the list under it moved with every turn of the wheel.
+#[test]
+fn a_sheet_over_a_scrolled_list_scrolls_apart_from_it() {
+    let tracks = library(30);
+    let skin = compile_test(
+        r##"{"list": [{"type": "list", "x": 0, "y": 30, "w": 480, "rows": 4, "row_height": 40,
+            "row": [{"type": "text", "x": 10, "y": 0, "w": 300, "h": 40, "text": "{label}"}],
+            "focused": [{"type": "text", "x": 10, "y": 0, "w": 300, "h": 40, "text": "{label}"}]}],
+          "sheet": [{"type": "list", "x": 40, "y": 200, "w": 400, "rows": 3, "row_height": 30,
+            "source": "sheet",
+            "row": [{"type": "text", "x": 10, "y": 0, "w": 300, "h": 30, "text": "{label}", "color": "#FF0000"}],
+            "focused": [{"type": "rect", "x": 0, "y": 0, "w": 400, "h": 30, "color": "#00FF00"},
+              {"type": "text", "x": 10, "y": 0, "w": 300, "h": 30, "text": "{label}", "color": "#FF0000"}]}]}"##,
+    )
+    .unwrap();
+    let mut ui = skinned(skin);
+    ui.ui_motion = true;
+    let mut m = model(Screen::Tracks);
+    m.navigation.focus = 12;
+    let list = |quads: &[reborn_graphics::Quad]| -> Vec<(u32, u32)> {
+        let mut ys: Vec<_> = coloured(quads, 0x0000_00FF)
+            .iter()
+            .filter(|q| q.y >= 30. && q.y < 190.)
+            .map(|q| (q.x.to_bits(), q.y.to_bits()))
+            .collect();
+        ys.sort_unstable();
+        ys
+    };
+    let under = list(&ui.draw(&m, &tracks, false));
+    assert!(!under.is_empty());
+    ui.action(&mut m, &tracks, reborn_core::Action::ContextMenu);
+    assert!(
+        ui.modal_rows_public(&m, &tracks).len() > 3,
+        "a menu longer than its window"
+    );
+    ui.draw(&m, &tracks, false);
+    for _ in 0..5 {
+        ui.action(&mut m, &tracks, reborn_core::Action::NavigateDown);
+        let quads = ui.draw(&m, &tracks, false);
+        assert_eq!(list(&quads), under, "the list under the menu keeps still");
+        let highlight = coloured(&quads, 0x00FF_00FF);
+        assert!(!highlight.is_empty(), "the focused menu row shows");
+        // Every menu row the window holds is drawn wholly inside it.
+        let rows = coloured(&quads, 0xFF00_00FF);
+        assert!(rows.iter().all(|q| q.y >= 199.5 && q.y + q.h <= 290.5));
+    }
+    // The menu settles (a shared spring pulled between two targets never did) with its top row
+    // drawn; while a row glides, a skin hides the rows not wholly inside the window.
+    let mut quads = ui.draw(&m, &tracks, false);
+    for _ in 0..40 {
+        if !ui.motion.settling() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        quads = ui.draw(&m, &tracks, false);
+    }
+    assert!(!ui.motion.settling(), "the menu comes to rest");
+    let rows = coloured(&quads, 0xFF00_00FF);
+    assert!(rows.iter().any(|q| q.y < 230.), "the top row is not blank");
+}
+
+/// Y2Reborn #221: when the atlas runs short, the small fonts that show names get Cyrillic first,
+/// and the letters most languages use come before the rare ones. A Winamp copy with full Noto
+/// fonts had Cyrillic only in its first three fonts by name, not in the list's.
+#[test]
+fn cyrillic_goes_to_the_list_fonts_first_when_room_is_short() {
+    let files = classic_files().with("images/bar.png", b"8x30");
+    let text = manifest(
+        r##"{"list": [{"type": "text", "w": 400, "h": 60, "text": "{screen}", "font": "a_big"}]}"##,
+    )
+    .replace(
+        r##""images":"##,
+        r##""fonts": {
+          "a_big": {"file": "fonts/OpenSans-Bold.ttf", "size": 36},
+          "b_big": {"file": "fonts/OpenSans-Regular.ttf", "size": 36},
+          "c_big": {"file": "fonts/OpenSans-SemiBold.ttf", "size": 36},
+          "row": {"file": "fonts/OpenSans-Regular.ttf", "size": 15},
+          "small": {"file": "fonts/OpenSans-Regular.ttf", "size": 11}}, "images":"##,
+    );
+    let skin = compile("t", &text, &files).unwrap();
+    let cyrillic = |i: usize| skin.fonts[i].glyphs.contains_key(&'Ж');
+    assert!(
+        cyrillic(3) && cyrillic(4),
+        "the row and small fonts have Cyrillic"
+    );
+    assert!(!cyrillic(0), "a large font is the one left without");
 }

@@ -202,6 +202,22 @@ impl Ui {
         Some(Effect::PlayBook(book.key.clone(), start))
     }
 
+    /// The Sleep Timer picker (#29), from Now Playing's menu or the Quick
+    /// Menu: the wheel chooses, Select starts it, Back leaves the timer as it
+    /// was. It opens on the timer set, else 30 min, so a quick Select never
+    /// turns a running timer off.
+    pub(crate) fn open_sleep_timer(m: &mut AppModel) {
+        let now = m
+            .sleep_timer
+            .map_or(reborn_core::SleepChoice::Minutes(30), |t| t.choice);
+        let focus = reborn_core::SleepChoice::all()
+            .iter()
+            .position(|c| *c == now)
+            .unwrap_or(0);
+        Self::open_modal(m, Modal::SleepTimer);
+        m.navigation.modal_focus = focus;
+    }
+
     pub(crate) fn context_action(
         &mut self,
         m: &mut AppModel,
@@ -223,17 +239,7 @@ impl Ui {
             return Effect::None;
         }
         if menu_key == "sleep_timer" {
-            // A picker (#29): the wheel chooses, Select starts it, Back leaves
-            // the timer as it was. It opens on the timer set, else 30 min.
-            let now = m
-                .sleep_timer
-                .map_or(reborn_core::SleepChoice::Minutes(30), |t| t.choice);
-            let focus = reborn_core::SleepChoice::all()
-                .iter()
-                .position(|c| *c == now)
-                .unwrap_or(0);
-            Self::open_modal(m, Modal::SleepTimer);
-            m.navigation.modal_focus = focus;
+            Self::open_sleep_timer(m);
             return Effect::None;
         }
         if menu_key.starts_with("sel_") {
@@ -285,8 +291,7 @@ impl Ui {
         }
         let queue_target = self.queue_target(m, Some(&source_key));
         let track_index = if m.screen == Screen::NowPlaying {
-            m.current()
-                .and_then(|current| tracks.iter().position(|track| track.id == current.id))
+            self.current_index(m, tracks)
         } else {
             self.menu_song(m, tracks, &source_key)
         };
@@ -317,20 +322,17 @@ impl Ui {
             }
             "save_queue" => {
                 Self::close_modal(m);
+                // Each song is looked up in Up Next's index: a pass over 120 000 songs for each
+                // of 5 000 queued ones takes seconds.
                 self.playlists.pending = m
                     .queue
                     .iter()
-                    .filter_map(|q| {
-                        tracks
-                            .iter()
-                            .position(|t| t.id == q.id && t.source_id == q.source_id)
-                    })
+                    .filter_map(|q| self.library_index(tracks, q))
                     .collect();
                 if self.playlists.pending.is_empty() {
                     self.flash("The queue has no songs to save");
                 } else {
-                    self.keyboard =
-                        Some(keyboard::Keyboard::new(keyboard::Purpose::PlaylistNew, ""));
+                    self.name_new_playlist(tracks);
                 }
                 return Effect::None;
             }
@@ -516,7 +518,7 @@ impl Ui {
                             return Effect::None;
                         }
                         self.keyboard = None;
-                        self.playlist_named(&purpose, text)
+                        self.playlist_named(tracks, &purpose, text)
                     }
                     Purpose::DeviceName => {
                         // Empty puts back the standard name; the keyboard keeps to the limit.
@@ -686,12 +688,23 @@ impl Ui {
         Effect::None
     }
 
-    /// The library index of the song playing.
+    /// The library index of the song playing. Now Playing asks on every frame (its heart, a
+    /// skin's `favorite`, the rows of its menu) and finding it can read the whole library, so
+    /// the answer is kept until the song or the library changes.
     pub(crate) fn current_index(&self, m: &AppModel, tracks: &[Track]) -> Option<usize> {
         let current = m.current()?;
-        tracks
+        let stamp = crate::library_stamp(tracks);
+        let mut cache = self.playing_index.borrow_mut();
+        if let Some((seen, id, source, index)) = &*cache {
+            if *seen == stamp && *id == current.id && *source == current.source_id {
+                return *index;
+            }
+        }
+        let index = tracks
             .iter()
-            .position(|t| t.id == current.id && t.source_id == current.source_id)
+            .position(|t| t.id == current.id && t.source_id == current.source_id);
+        *cache = Some((stamp, current.id, current.source_id.clone(), index));
+        index
     }
 
     /// The heart in a song's menu.

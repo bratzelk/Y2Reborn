@@ -155,11 +155,16 @@ pub fn charset() -> impl Iterator<Item = char> {
 /// picture and every font's `charset()` is in (Y2Reborn #221: Cyrillic names were drawn in
 /// Reborn's own font next to the skin's). Each goes in whole or not at all, so a word never mixes
 /// two fonts; a skin that fills its atlas keeps the fallback as before, never an error.
-pub const EXTRA_SCRIPTS: [&[(u32, u32)]; 3] = [
-    // Cyrillic and its supplement.
-    &[(0x400, 0x52f)],
+/// Cyrillic comes in two steps: the letters Russian, Ukrainian, Belarusian, Bulgarian, Serbian and
+/// Macedonian use (96 and Ukrainian Ґ) before the rarer ones, which alone took three times the
+/// room and left a skin's list font without Cyrillic (#221, a Winamp copy with full Noto fonts).
+pub const EXTRA_SCRIPTS: [&[(u32, u32)]; 4] = [
+    // Cyrillic as most languages write it.
+    &[(0x400, 0x45f), (0x490, 0x491)],
     // Greek.
     &[(0x370, 0x3ff)],
+    // The rest of Cyrillic and its supplement.
+    &[(0x460, 0x48f), (0x492, 0x52f)],
     // Latin Extended-B and Latin Extended Additional (Vietnamese, Romanian, Pinyin tones).
     &[(0x180, 0x24f), (0x1e00, 0x1eff)],
 ];
@@ -225,6 +230,36 @@ pub(crate) struct Coverage {
     pub alpha: Vec<u8>,
 }
 
+/// A glyph's bitmap size, with its top-left `left` pixels right of the pen
+/// and `top` pixels above the baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Bounds {
+    pub w: usize,
+    pub h: usize,
+    pub left: i16,
+    pub top: i16,
+}
+
+/// Glyph `id`'s bounds at `scale` pixels per font unit, from its outline
+/// without rasterising; `None` for a blank glyph (no outline).
+pub(crate) fn bounds(
+    face: &ttf_parser::Face,
+    id: ttf_parser::GlyphId,
+    scale: f32,
+) -> Option<Bounds> {
+    let bbox = face.glyph_bounding_box(id)?;
+    let left = (f32::from(bbox.x_min) * scale).floor();
+    let top = (f32::from(bbox.y_max) * scale).ceil();
+    let right = (f32::from(bbox.x_max) * scale).ceil();
+    let bottom = (f32::from(bbox.y_min) * scale).floor();
+    Some(Bounds {
+        w: (right - left) as usize + 1,
+        h: (top - bottom) as usize + 1,
+        left: left as i16,
+        top: top as i16,
+    })
+}
+
 /// Rasterise glyph `id` at `scale` pixels per font unit; `None` for a blank
 /// glyph (no outline) or one larger than `max` pixels on a side.
 pub(crate) fn coverage(
@@ -234,38 +269,44 @@ pub(crate) fn coverage(
     raster: &mut ab_glyph_rasterizer::Rasterizer,
     max: usize,
 ) -> Result<Option<Coverage>, ()> {
-    let Some(bbox) = face.glyph_bounding_box(id) else {
+    let Some(b) = bounds(face, id, scale) else {
         return Ok(None);
     };
-    let left = (f32::from(bbox.x_min) * scale).floor();
-    let top = (f32::from(bbox.y_max) * scale).ceil();
-    let right = (f32::from(bbox.x_max) * scale).ceil();
-    let bottom = (f32::from(bbox.y_min) * scale).floor();
-    let (w, h) = ((right - left) as usize + 1, (top - bottom) as usize + 1);
-    if w > max || h > max {
+    if b.w > max || b.h > max {
         return Err(());
     }
-    raster.reset(w, h);
+    Ok(Some(coverage_within(face, id, scale, b, raster)))
+}
+
+/// Rasterise glyph `id` at `scale` into `b`, the bounds `bounds` measured.
+pub(crate) fn coverage_within(
+    face: &ttf_parser::Face,
+    id: ttf_parser::GlyphId,
+    scale: f32,
+    b: Bounds,
+    raster: &mut ab_glyph_rasterizer::Rasterizer,
+) -> Coverage {
+    raster.reset(b.w, b.h);
     let mut outline = Outline {
         raster,
         scale,
-        x0: left / scale,
-        y0: top / scale,
+        x0: f32::from(b.left) / scale,
+        y0: f32::from(b.top) / scale,
         start: ab_glyph_rasterizer::point(0., 0.),
         last: ab_glyph_rasterizer::point(0., 0.),
     };
     face.outline_glyph(id, &mut outline);
-    let mut alpha = vec![0; w * h];
+    let mut alpha = vec![0; b.w * b.h];
     raster.for_each_pixel_2d(|x, y, a| {
-        alpha[y as usize * w + x as usize] = (a.clamp(0., 1.) * 255.).round() as u8;
+        alpha[y as usize * b.w + x as usize] = (a.clamp(0., 1.) * 255.).round() as u8;
     });
-    Ok(Some(Coverage {
-        w,
-        h,
-        left: left as i16,
-        top: top as i16,
+    Coverage {
+        w: b.w,
+        h: b.h,
+        left: b.left,
+        top: b.top,
         alpha,
-    }))
+    }
 }
 
 /// Rasterise `charset()` from `data` at `px` into the atlas.
@@ -293,11 +334,15 @@ pub fn rasterise(atlas: &mut Atlas, data: &[u8], px: f32, ascii: bool) -> Result
 
 /// `EXTRA_SCRIPTS` for every font with a source (`None`: an ascii-charset font). Every font gets
 /// the first script before any gets the next: room left over goes to the most-used script first.
+/// Within a script the smallest fonts go first: list rows and captions, where names show, cost
+/// a fraction of a large display font, which is the one left without when room runs out (#221).
 pub fn extend_all(atlas: &mut Atlas, fonts: &mut [Font], sources: &[Option<Vec<u8>>]) {
+    let mut order: Vec<usize> = (0..fonts.len().min(sources.len())).collect();
+    order.sort_by(|&a, &b| fonts[a].px.total_cmp(&fonts[b].px));
     for script in EXTRA_SCRIPTS {
-        for (font, data) in fonts.iter_mut().zip(sources) {
-            if let Some(data) = data {
-                extend(atlas, data, font, script);
+        for &i in &order {
+            if let Some(data) = &sources[i] {
+                extend(atlas, data, &mut fonts[i], script);
             }
         }
     }

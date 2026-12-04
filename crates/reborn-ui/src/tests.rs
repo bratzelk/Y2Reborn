@@ -138,6 +138,13 @@ fn radio_bluetooth() -> BluetoothView {
     }
 }
 
+/// Bluetooth > Sound Quality (Settings v2: the codec rows left the service menu).
+fn sound_quality() -> AppModel {
+    let mut m = app(Screen::Bluetooth);
+    m.navigation.filter = pages::BT_CODECS.into();
+    m
+}
+
 fn select_key(ui: &mut Ui, m: &mut AppModel, key: &str) -> Effect {
     let tracks = std::mem::take(&mut m.library.tracks);
     let rows = ui.rows(m, &tracks);
@@ -358,9 +365,9 @@ fn pinned_music_lists_stand_after_music_on_home() {
 }
 
 #[test]
-fn home_menu_switches_pin_and_unpin_from_customize() {
+fn home_menu_switches_pin_and_unpin_from_library() {
     let mut ui = radios();
-    let mut m = app(Screen::Customize);
+    let mut m = app(Screen::SettingsLibrary);
     let tracks = m.library.tracks.clone();
     let rows = ui.rows(&m, &tracks);
     m.navigation.focus = rows.iter().position(|r| r.key == "home_menu").unwrap();
@@ -423,7 +430,7 @@ fn home_places_can_be_hidden_but_now_playing_and_settings_stay() {
     let keys =
         |m: &AppModel| -> Vec<String> { ui.rows(m, &tracks).into_iter().map(|r| r.key).collect() };
     let summary = |m: &mut AppModel| {
-        let screen = std::mem::replace(&mut m.screen, Screen::Customize);
+        let screen = std::mem::replace(&mut m.screen, Screen::SettingsLibrary);
         let rows = ui.rows(m, &tracks);
         m.screen = screen;
         rows.into_iter()
@@ -497,7 +504,7 @@ fn back_to_home_after_a_home_menu_change_keeps_the_place_focused() {
         ui.rows(m, &tracks).into_iter().map(|r| r.key).collect()
     };
     select_key(&mut ui, &mut m, "settings");
-    select_key(&mut ui, &mut m, "customize");
+    select_key(&mut ui, &mut m, "library");
     select_key(&mut ui, &mut m, "home_menu");
     // Hide Radio, pin Albums and Songs: Settings moves from 5 to 6.
     for (key, effect) in [
@@ -586,6 +593,35 @@ fn the_home_menu_says_when_an_empty_shelf_keeps_a_place_off_home() {
     with_book(&mut m);
     assert_eq!(note(&m, "home_audiobooks"), "", "a book: Home shows it");
     assert_eq!(note(&m, "home_show:videos"), "No videos yet");
+}
+
+#[test]
+fn home_looks_for_books_and_films_once_per_library_and_when_a_card_goes() {
+    // Home is drawn about 29 times a second while a song plays. Whether Audiobooks and Videos
+    // stand on it read the whole library on every one of those frames.
+    let ui = radios();
+    let mut m = app(Screen::Home);
+    with_book(&mut m);
+    m.library.tracks[0].codec = "h264/aac".into();
+    let mut tracks = m.library.tracks.clone();
+    let shelves = |tracks: &[Track]| -> [bool; 2] {
+        let rows = ui.rows(&m, tracks);
+        ["audiobooks", "videos"].map(|key| rows.iter().any(|r| r.key == key))
+    };
+    assert_eq!(shelves(&tracks), [true, true]);
+    // The library changed where it lies (the app never does that: it publishes a new one).
+    // The next frame still shows what was found, so it did not read the library again.
+    for t in &mut tracks {
+        t.online = false;
+    }
+    assert_eq!(shelves(&tracks), [true, true], "read once per library");
+    // A card taken out: the app publishes the library again and says so
+    // (`invalidate_catalog`). The very next frame leaves out what the card held.
+    ui.invalidate_catalog();
+    assert_eq!(shelves(&tracks), [false, false]);
+    // The card back: a new library, looked at again without being told.
+    let back = m.library.tracks.clone();
+    assert_eq!(shelves(&back), [true, true]);
 }
 
 #[test]
@@ -711,6 +747,53 @@ fn the_book_list_is_kept_and_the_playing_book_follows_the_sound() {
         m.navigation.focus
     );
     assert_eq!(ui.row_count(&m, &tracks), 41);
+}
+
+/// A book's page works out where the listener is once a frame and makes rows only for the
+/// chapters in view; it shows a new, a playing and a finished book as before.
+#[test]
+fn a_books_page_shows_where_the_listener_is() {
+    use reborn_core::books::{books, Listening};
+    let ui = radios();
+    let mut m = app(Screen::Book);
+    with_book(&mut m);
+    let tracks = m.library.tracks.clone();
+    let book = books(&tracks).remove(0);
+    m.navigation.filter = book.key.clone();
+    let shows = |m: &AppModel, expected: &[&str], absent: &str| {
+        let text = drawn_text(&ui.draw(m, &tracks, false));
+        for line in expected {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(!text.contains(absent), "{absent}: {text}");
+    };
+    shows(
+        &m,
+        &["Play", "3 min · 3 chapters", "Teil 1", "Teil 3"],
+        "Start Over",
+    );
+    // Halfway through part two, playing.
+    let parts: Vec<Track> = book.parts.iter().map(|&i| tracks[i].clone()).collect();
+    m.replace_queue(parts, 1).unwrap();
+    m.book = Some(Listening::new(&book, &tracks, 1.0));
+    m.position_ms = 30_000;
+    shows(
+        &m,
+        &[
+            "Continue",
+            "Start Over",
+            "Chapter 2 of 3 · 50 % · 1 min left",
+            "Teil 2",
+        ],
+        "Play",
+    );
+    // The playing book's chapters are read where they are, not copied for each look.
+    let listening = crate::views_books::listening(&m, &tracks, &book);
+    assert!(matches!(listening, std::borrow::Cow::Borrowed(_)));
+    // Finished, and no longer playing.
+    m.book = None;
+    m.library.shelf.set_finished(&book, &tracks, true, 2);
+    shows(&m, &["Play", "Start Over", "Finished"], "Continue");
 }
 
 #[test]
@@ -1149,6 +1232,22 @@ fn diagnostics_is_the_only_technical_subtree_and_lives_under_system() {
 }
 
 #[test]
+fn the_service_menu_opens_software_update_and_shows_the_short_version() {
+    let mut ui = radios();
+    let mut m = app(Screen::SettingsSystem);
+    let rows = ui.rows(&m, &m.library.tracks);
+    let label = |label: &str| rows.iter().position(|r| r.label == label).unwrap();
+    let about = rows[label("About")].secondary.clone();
+    m.navigation.focus = label("Software Update");
+    ui.model_action(&mut m, Action::Select);
+    assert_eq!(
+        (m.screen, m.navigation.filter.as_str()),
+        (Screen::Update, pages::SOFTWARE_UPDATE)
+    );
+    assert_eq!(about, pages::short_version(reborn_core::VERSION));
+}
+
+#[test]
 fn storage_offers_the_computer_page_only_while_a_cable_is_in() {
     let ui = radios();
     let mut m = app(Screen::Storage);
@@ -1242,7 +1341,7 @@ fn album_back_returns_to_the_same_album_offset_and_focus() {
 fn every_interactive_screen_draws_exactly_one_focus() {
     let ui = radios();
     // Storage holds rows only with a cable in or its setup waiting (9.2.10).
-    let static_pages = [Screen::TrackInfo, Screen::Battery, Screen::Storage];
+    let static_pages = [Screen::TrackInfo, Screen::Storage];
     for screen in NORMAL_SCREENS.into_iter().chain([
         Screen::Maintenance,
         Screen::Diagnostics,
@@ -1400,6 +1499,40 @@ fn the_quick_menu_switches_radios_sets_brightness_and_turns_off() {
 }
 
 #[test]
+fn the_quick_menu_sleep_timer_opens_on_the_timer_set() {
+    use reborn_core::SleepChoice;
+    let mut ui = radios();
+    let mut m = app(Screen::Albums);
+    let open = |ui: &mut Ui, m: &mut AppModel| {
+        ui.model_action(m, Action::PowerHold);
+        m.navigation.modal_focus = ui
+            .modal_rows(m, &[])
+            .iter()
+            .position(|r| r.key == "quick:sleep")
+            .unwrap();
+        ui.model_action(m, Action::Select);
+        assert_eq!(m.navigation.modal, Some(Modal::SleepTimer));
+    };
+    // Off: on 30 min, as from Now Playing's menu.
+    open(&mut ui, &mut m);
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::SetSleepTimer(SleepChoice::Minutes(30))
+    );
+    // Running: a quick Select keeps it instead of turning it off.
+    m.sleep_timer = Some(reborn_core::SleepTimer {
+        choice: SleepChoice::Minutes(45),
+        until: Some(Instant::now() + Duration::from_secs(20 * 60)),
+        item: m.sleep_item(),
+    });
+    open(&mut ui, &mut m);
+    assert_eq!(
+        ui.model_action(&mut m, Action::Select),
+        Effect::SetSleepTimer(SleepChoice::Minutes(45))
+    );
+}
+
+#[test]
 fn settings_switches_toggle_in_place() {
     let mut ui = radios();
     let mut m = app(Screen::Wifi);
@@ -1434,8 +1567,8 @@ fn time_zone_opens_at_the_chosen_zone_and_the_status_bar_shows_its_time() {
     let mut ui = radios();
     // 2026-10-12 09:41 UTC.
     ui.clock_fixed = Some(1_791_798_060);
-    // Settings > System (9.2.10: the clock left Display).
-    let mut m = app(Screen::Update);
+    // System > Date & Time (Settings v2: the time zone is part of the clock).
+    let mut m = app(Screen::DateTime);
     let row = |ui: &Ui, m: &AppModel| {
         ui.rows(m, &m.library.tracks)
             .into_iter()
@@ -1485,7 +1618,7 @@ fn time_zone_opens_at_the_chosen_zone_and_the_status_bar_shows_its_time() {
     assert_eq!(m.screen, Screen::TimeZone);
     assert!(m.navigation.filter.is_empty(), "back to the countries");
     ui.model_action(&mut m, Action::Back);
-    assert_eq!(m.screen, Screen::Update);
+    assert_eq!(m.screen, Screen::DateTime);
 }
 
 #[test]
@@ -1538,7 +1671,8 @@ fn date_and_time_are_set_by_hand_from_system() {
         .into_iter()
         .map(|r| r.secondary)
         .collect();
-    assert_eq!(values, ["2026", "October", "12", "14:40", ""]);
+    // Settings v2: the time zone is the page's first row.
+    assert_eq!(values, ["Berlin", "2026", "October", "12", "14:40", ""]);
     // Busy with another task: nothing is sent.
     m.platform.busy = Some(PlatformTask::Refresh);
     assert_eq!(select_key(&mut ui, &mut m, "date_set"), Effect::None);
@@ -1606,7 +1740,6 @@ fn headphone_level_and_dac_filter_pickers_show_and_set_the_choice() {
     let mut m = app(Screen::SettingsAudio);
     let rows = ui.rows(&m, &m.library.tracks);
     assert_eq!(rows.len(), 5);
-    assert_eq!(pages::jack_summary(&m), "Level Low · Filter Fast");
     assert_eq!(select_key(&mut ui, &mut m, "output_page"), Effect::None);
     assert_eq!(m.screen, Screen::Output);
     let rows = ui.rows(&m, &m.library.tracks);
@@ -1771,9 +1904,11 @@ fn wheel_one_detent_is_one_step_outside_long_library_lists() {
 }
 
 #[test]
-fn settings_has_eight_places_and_customize_three_pages_with_pickers() {
-    // Owner, 9.2.10: Customize was nine loose settings; now Home Menu, Browsing and Wheel &
-    // Buttons, a picker for three or more choices, and a line on the setting in focus.
+fn settings_has_eight_places_and_each_setting_has_one_home() {
+    // Settings v2 (docs/ui/REBORN-SETTINGS-V2-PLAN.md): Customize is gone; the buttons and the
+    // wheel are a place, the look sits with the screen, Battery is a place, and Home Menu and
+    // Browsing are part of Library. Three or more choices open a picker; a line under every
+    // page says what the setting in focus does.
     let mut ui = radios();
     let mut m = app(Screen::Settings);
     let tracks = m.library.tracks.clone();
@@ -1791,16 +1926,16 @@ fn settings_has_eight_places_and_customize_three_pages_with_pickers() {
     };
     let hint = |ui: &Ui, m: &AppModel| pages::page(ui, m, &tracks).status.unwrap_or_default();
     assert_eq!(
-        keys(&ui, &m),
+        labels(&ui, &m),
         [
-            "bluetooth",
-            "wifi",
-            "audio",
-            "display",
-            "theme",
-            "customize",
-            "library",
-            "update"
+            "Bluetooth",
+            "Wi-Fi",
+            "Sound",
+            "Display & Skin",
+            "Buttons & Wheel",
+            "Library",
+            "Battery",
+            "System"
         ]
     );
     m.navigation.focus = 7;
@@ -1809,13 +1944,28 @@ fn settings_has_eight_places_and_customize_three_pages_with_pickers() {
         text.contains("Bluetooth") && text.contains("System"),
         "all on one screen: {text}"
     );
-    select_key(&mut ui, &mut m, "customize");
+    assert!(
+        text.contains("Updates, the player's name"),
+        "the line: {text}"
+    );
+
+    // Display & Skin: the screen and its look.
+    select_key(&mut ui, &mut m, "display");
     assert_eq!(
         keys(&ui, &m),
-        ["home_menu", "customize:browsing", "customize:buttons"]
+        ["brightness", "screen_timeout", "theme", "smooth_scrolling"]
+    );
+    m.navigation.focus = 3;
+    assert!(hint(&ui, &m).starts_with("Lists glide"));
+    ui.model_action(&mut m, Action::Back);
+
+    // Library: Home Menu and Browsing first.
+    select_key(&mut ui, &mut m, "library");
+    assert_eq!(
+        keys(&ui, &m)[..2],
+        ["home_menu".to_owned(), "customize:browsing".to_owned()]
     );
     assert!(hint(&ui, &m).starts_with("Which places Home shows"));
-
     select_key(&mut ui, &mut m, "customize:browsing");
     assert_eq!(
         (m.screen, m.navigation.filter.as_str()),
@@ -1828,11 +1978,14 @@ fn settings_has_eight_places_and_customize_three_pages_with_pickers() {
             "Sort Albums",
             "Artist's Albums",
             "Artists List",
-            "Lists Wrap Around",
-            "Smooth Scrolling",
             "Audiobook Series",
             "FM Radio"
         ]
+    );
+    assert_eq!(
+        crate::screens::screen_title(&m),
+        "Library › Browsing",
+        "where it is"
     );
     assert_eq!(row(&ui, &m, "album_view").kind, RowKind::Toggle(true));
     assert_eq!(
@@ -1850,45 +2003,27 @@ fn settings_has_eight_places_and_customize_three_pages_with_pickers() {
         select_key(&mut ui, &mut m, "artists_list"),
         Effect::SetArtistsList(reborn_core::ArtistsList::AlbumArtists)
     );
-    // Three choices: a picker that opens on the current one and explains it.
-    assert_eq!(row(&ui, &m, "choose:wrap_around").secondary, "Menus Only");
-    select_key(&mut ui, &mut m, "choose:wrap_around");
-    assert_eq!(m.navigation.filter, "choose:wrap_around");
-    assert_eq!(m.navigation.focus, 1);
-    assert_eq!(labels(&ui, &m), ["Off", "Menus Only", "Everywhere"]);
-    assert_eq!(row(&ui, &m, "set:wrap_around:1").kind, RowKind::Check(true));
-    assert!(hint(&ui, &m).contains("library stops at its ends"));
-    assert_eq!(
-        select_key(&mut ui, &mut m, "set:wrap_around:2"),
-        Effect::SetWrapAround(WrapAround::Everywhere)
-    );
-    let drawn = drawn_text(&ui.draw(&m, &tracks, false));
-    assert!(drawn.contains("Lists Wrap Around"), "its title: {drawn}");
     ui.model_action(&mut m, Action::Back);
-    assert_eq!(m.navigation.filter, "browsing");
-    ui.model_action(&mut m, Action::Back);
+    assert_eq!(m.screen, Screen::SettingsLibrary);
     assert_eq!(
-        (m.screen, m.navigation.filter.as_str()),
-        (Screen::Customize, "")
+        m.navigation.focus, 1,
+        "Back returns to the row it came from"
     );
+    ui.model_action(&mut m, Action::Back);
 
-    select_key(&mut ui, &mut m, "customize:buttons");
+    // Buttons & Wheel: how the player answers your hands.
+    select_key(&mut ui, &mut m, "customize");
     assert_eq!(
         labels(&ui, &m),
         [
-            "Layout",
-            "In Menus",
-            "On Now Playing",
-            "Screen Off",
+            "Buttons",
             "Hold Time",
             "Wheel Click",
-            "Haptics"
+            "Haptics",
+            "Lists Wrap Around"
         ]
     );
-    assert_eq!(
-        row(&ui, &m, "customize:buttons:layouts").secondary,
-        "Reborn Default"
-    );
+    assert_eq!(crate::screens::screen_title(&m), "Buttons & Wheel");
     // #67, #77: a switch, Off by default.
     assert_eq!(row(&ui, &m, "wheel_click").kind, RowKind::Toggle(false));
     assert_eq!(
@@ -1902,9 +2037,65 @@ fn settings_has_eight_places_and_customize_three_pages_with_pickers() {
         select_key(&mut ui, &mut m, "set:haptics:1"),
         Effect::SetHaptics(reborn_core::Haptics::Light)
     );
+    ui.model_action(&mut m, Action::Back);
+    // Three choices: a picker that opens on the current one and explains it.
+    assert_eq!(row(&ui, &m, "choose:wrap_around").secondary, "Menus Only");
+    select_key(&mut ui, &mut m, "choose:wrap_around");
+    assert_eq!(m.navigation.filter, "choose:wrap_around");
+    assert_eq!(m.navigation.focus, 1);
+    assert_eq!(labels(&ui, &m), ["Off", "Menus Only", "Everywhere"]);
+    assert_eq!(row(&ui, &m, "set:wrap_around:1").kind, RowKind::Check(true));
+    assert!(hint(&ui, &m).contains("library stops at its ends"));
+    assert_eq!(
+        select_key(&mut ui, &mut m, "set:wrap_around:2"),
+        Effect::SetWrapAround(WrapAround::Everywhere)
+    );
+    assert_eq!(
+        crate::screens::screen_title(&m),
+        "Buttons & Wheel › Lists Wrap Around"
+    );
+    // Beside the status icons the path doesn't fit: the title stays.
+    let drawn = drawn_text(&ui.draw(&m, &tracks, false));
+    assert!(drawn.contains("Lists Wrap Around"), "its title: {drawn}");
+    ui.model_action(&mut m, Action::Back);
+    assert_eq!(
+        (m.screen, m.navigation.filter.as_str()),
+        (Screen::Customize, "")
+    );
+    select_key(&mut ui, &mut m, "customize:buttons");
+    assert_eq!(
+        labels(&ui, &m),
+        ["Layout", "In Menus", "On Now Playing", "Screen Off"]
+    );
+    assert_eq!(
+        row(&ui, &m, "customize:buttons:layouts").secondary,
+        "Reborn Default"
+    );
     // A session saved on the older Wheel & Buttons page opens Buttons.
     m.navigation.filter = "wheel".into();
     assert_eq!(labels(&ui, &m)[0], "Layout");
+
+    // Battery: the charge and Battery Saver.
+    let mut m = app(Screen::Settings);
+    select_key(&mut ui, &mut m, "battery");
+    assert_eq!(keys(&ui, &m), ["battery_saver"]);
+    select_key(&mut ui, &mut m, "battery_saver");
+    assert_eq!(crate::screens::screen_title(&m), "Battery › Battery Saver");
+
+    // System: the player's name is here, the time zone is part of Date & Time.
+    let mut m = app(Screen::Settings);
+    ui.bluetooth.name = Some("Car Player".into());
+    select_key(&mut ui, &mut m, "update");
+    assert_eq!(
+        keys(&ui, &m),
+        [
+            "software_update",
+            "device_name",
+            "date_time",
+            "maintenance",
+            "about"
+        ]
+    );
 }
 
 fn labels(ui: &Ui, m: &AppModel) -> Vec<String> {
@@ -2380,15 +2571,18 @@ fn other_network_joins_a_hidden_network_by_its_name() {
 }
 
 #[test]
-fn about_names_the_player_and_renames_it_with_the_keyboard() {
-    // #217: two players in one car both showed as "Y2Linux".
+fn system_names_the_player_and_renames_it_with_the_keyboard() {
+    // #217: two players in one car both showed as "Y2Linux". Settings v2: on System itself.
     use crate::keyboard::Purpose;
     let mut ui = radios();
-    let mut m = app(Screen::About);
+    let mut m = app(Screen::Update);
     // A platform that does not tell the name (older than renaming) shows no row.
-    assert_eq!(labels(&ui, &m), ["Version", "Licenses"]);
+    assert!(!labels(&ui, &m).iter().any(|l| l == "Name"));
     ui.bluetooth.name = Some("Y2Linux".into());
-    assert_eq!(labels(&ui, &m), ["Name", "Version", "Licenses"]);
+    assert_eq!(
+        labels(&ui, &m)[..2],
+        ["Software Update".to_owned(), "Name".to_owned()]
+    );
     assert_eq!(row(&ui, &m, "device_name").secondary, "Y2Linux");
     select_key(&mut ui, &mut m, "device_name");
     let k = ui.keyboard.as_ref().expect("the keyboard opens");
@@ -2416,7 +2610,7 @@ fn about_names_the_player_and_renames_it_with_the_keyboard() {
 fn a_name_too_long_for_the_radio_daemon_stays_on_the_keyboard() {
     let mut ui = radios();
     ui.bluetooth.name = Some("Y2Linux".into());
-    let mut m = app(Screen::About);
+    let mut m = app(Screen::Update);
     select_key(&mut ui, &mut m, "device_name");
     // Typed keys stop at 32 bytes; text set another way is still checked on Done.
     ui.keyboard.as_mut().unwrap().text = "é".repeat(17);
@@ -2961,6 +3155,25 @@ fn empty_library_and_queue_offer_one_recovery_action() {
 }
 
 #[test]
+fn select_on_an_empty_list_scans_only_where_it_offers_to() {
+    let mut ui = radios();
+    // Nothing played yet: no button, and nothing a scan would find.
+    let mut m = app(Screen::Tracks);
+    m.navigation.filter = crate::play_options::RECENTLY_PLAYED.into();
+    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 0);
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+    // No storage to read: no button either.
+    let mut m = app(Screen::Albums);
+    m.library.tracks.clear();
+    let sources = std::mem::take(&mut m.sources);
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::None);
+    // A scan that did not finish offers Scan for Music again.
+    m.sources = sources;
+    m.library.error = Some("x".into());
+    assert_eq!(ui.model_action(&mut m, Action::Select), Effect::ScanLibrary);
+}
+
+#[test]
 fn filtered_track_context_actions_stay_on_the_selected_track() {
     let mut tracks = library();
     tracks[0].album = "Other".into();
@@ -3160,6 +3373,103 @@ fn storage_with_both_volumes_and_two_actions_stays_on_the_screen() {
     assert!(text.contains("From a Computer") && text.contains("Repair SD Card"));
     let bottom = quads.iter().map(|q| q.y + q.h).fold(0., f32::max);
     assert!(bottom <= crate::theme::HEIGHT, "drawn to {bottom}");
+}
+
+#[test]
+fn storage_with_three_or_four_actions_shows_the_focused_one_on_the_screen() {
+    use reborn_core::platform::InternalSetup;
+    let ui = radios();
+    let mut m = storage_with_a_card();
+    m.platform.snapshot.usb = UsbTransfer::Ready;
+    m.platform.snapshot.storage.sd = SdCard::ReadOnly(VolumeSpace {
+        state: VolumeState::Ready,
+        free_bytes: Some(44_000_000_000),
+        total_bytes: Some(128_000_000_000),
+    });
+    // A platform with the SD drive always lists its switch: a third action.
+    m.platform.snapshot.sd_disk = Some(false);
+    let tracks = m.library.tracks.clone();
+    let waiting = InternalSetup::Waiting {
+        files: 12,
+        bytes: 3_000_000_000,
+    };
+    // Three actions; four with the old storage waiting; the same with a warning above them.
+    for (setup, state, count) in [
+        (InternalSetup::NotNeeded, VolumeState::Ready, 3),
+        (waiting, VolumeState::Ready, 4),
+        (InternalSetup::NotNeeded, VolumeState::AlmostFull, 3),
+        (waiting, VolumeState::AlmostFull, 4),
+    ] {
+        m.platform.snapshot.internal_setup = setup;
+        m.platform.snapshot.storage.internal.state = state;
+        let labels: Vec<String> = ui.rows(&m, &tracks).into_iter().map(|r| r.label).collect();
+        assert_eq!(labels.len(), count, "{labels:?}");
+        for (focus, label) in labels.iter().enumerate() {
+            m.navigation.focus = focus;
+            let quads = ui.draw(&m, &tracks, false);
+            let bottom = quads.iter().map(|q| q.y + q.h).fold(0., f32::max);
+            let at = format!("{state:?} {count} actions, focus on {label:?}");
+            assert!(bottom <= crate::theme::HEIGHT, "{at}: drawn to {bottom}");
+            assert!(
+                drawn_text(&quads).contains(label.as_str()),
+                "{at}: not drawn"
+            );
+        }
+    }
+}
+
+#[test]
+fn storage_draws_its_warning_and_what_it_is_still_checking() {
+    let ui = radios();
+    let mut m = storage_with_a_card();
+    let tracks = m.library.tracks.clone();
+    let drawn = |m: &AppModel| drawn_text(&ui.draw(m, &tracks, false));
+    for (state, title, body) in [
+        (
+            VolumeState::AlmostFull,
+            "Storage Almost Full",
+            "Remove some music",
+        ),
+        (
+            VolumeState::LowSpace,
+            "Storage Running Low",
+            "when convenient",
+        ),
+        (
+            VolumeState::ReadOnly,
+            "Storage Problem",
+            "Internal storage can't be written",
+        ),
+        (
+            VolumeState::Error,
+            "Storage Problem",
+            "Internal storage can't be written",
+        ),
+    ] {
+        m.platform.snapshot.storage.internal.state = state;
+        let text = drawn(&m);
+        assert!(
+            text.contains(title) && text.contains(body),
+            "{state:?}: {text}"
+        );
+        // The volumes stay on the page under it.
+        assert!(text.contains("Internal Storage") && text.contains("40.0 GB"));
+    }
+    m.platform.snapshot.storage.internal.state = VolumeState::Ready;
+    // An SD card the platform has not reported yet is being checked, not missing.
+    m.platform.snapshot.storage.sd = SdCard::Unknown;
+    let text = drawn(&m);
+    assert!(
+        text.contains("Checking") && !text.contains("No SD card"),
+        "{text}"
+    );
+    // Before the platform's first answer nothing is known of either volume.
+    m.platform.snapshot.observed = false;
+    let text = drawn(&m);
+    assert!(
+        text.contains("Checking Storage") && !text.contains("No SD card"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -3370,7 +3680,7 @@ fn diagnostic_export_is_distinct_from_private_backup_and_soc_is_labelled() {
 fn ldac_controls_need_real_runtime_support_and_preference_is_not_actual() {
     use reborn_core::platform::{BluetoothQuality, LdacQuality};
     let mut ui = radios();
-    let mut m = app(Screen::SettingsSystem);
+    let mut m = sound_quality();
     m.settings.codec_preference = CodecPreference::Ldac;
     ui.bluetooth.codec_choices = vec![CodecPreference::Sbc, CodecPreference::Ldac];
     assert!(!ui
@@ -3407,7 +3717,7 @@ fn ldac_controls_need_real_runtime_support_and_preference_is_not_actual() {
 fn aac_headphones_get_quality_and_auto_rate_rows() {
     use reborn_core::platform::{AacQuality, BluetoothQuality};
     let mut ui = radios();
-    let mut m = app(Screen::SettingsSystem);
+    let mut m = sound_quality();
     ui.bluetooth.codec_choices = vec![CodecPreference::Sbc, CodecPreference::Aac];
     // No rows until the platform reports AAC settings.
     assert!(!ui
@@ -3440,7 +3750,7 @@ fn aac_headphones_get_quality_and_auto_rate_rows() {
 fn sbc_only_peer_gets_auto_rate_and_no_quality_row() {
     use reborn_core::platform::BluetoothQuality;
     let mut ui = radios();
-    let mut m = app(Screen::SettingsSystem);
+    let mut m = sound_quality();
     ui.bluetooth.codec_choices.clear();
     ui.bluetooth.sbc_quality_available = true;
     m.platform.snapshot.bluetooth_quality = BluetoothQuality::default();
@@ -3593,6 +3903,25 @@ fn now_playing_shows_icons_only_for_options_that_differ_from_the_default_and_nev
         !text.contains("77") && !text.to_lowercase().contains("vol"),
         "{text}"
     );
+}
+
+#[test]
+fn now_playing_shows_the_eq_icon_while_a_headphone_profile_plays() {
+    let ui = radios();
+    let mut m = app(Screen::NowPlaying);
+    let eq = |m: &AppModel| {
+        ui.draw(m, &m.library.tracks, false)
+            .iter()
+            .filter(|q| q.tex == reborn_graphics::Tex::Mask && q.src == maskdata::EQ)
+            .count()
+    };
+    assert_eq!(eq(&m), 0);
+    // An imported profile is on with the five bands off; playback filters the sound by it.
+    let profile = "Filter 1: ON PK Fc 100 Hz Gain 3 dB Q 1\n";
+    m.settings.eq_profile = Some(reborn_core::eq::parse("HD 650", profile).unwrap());
+    m.settings.eq_profile_on = true;
+    assert!(!m.settings.eq_enabled && m.settings.active_eq().is_some());
+    assert_eq!(eq(&m), 1);
 }
 
 #[test]
@@ -3827,6 +4156,34 @@ fn low_battery_raises_one_dialog_per_level_and_ok_acknowledges_it() {
     assert_eq!(ui.alert, Some(Alert::BatteryLow), "recharged and low again");
 }
 
+/// Y2Reborn #238: the critical banner stays only until its alert is dismissed (and while the
+/// player shuts down); afterwards each lower percentage shows it briefly, so it no longer hides
+/// the song's progress from 10 % down to 5 %.
+#[test]
+fn the_critical_battery_banner_leaves_once_its_alert_is_dismissed() {
+    let mut ui = radios();
+    let mut m = app(Screen::Home);
+    m.platform.battery.percent = Some(9);
+    m.platform.battery.level = LowBattery::Critical;
+    ui.observe(&m);
+    assert_eq!(ui.alert, Some(Alert::BatteryLow));
+    assert_eq!(ui.battery_banner(&m).as_deref(), Some("Battery low · 9%"));
+    ui.model_action(&mut m, Action::Select);
+    assert_eq!(ui.battery_banner(&m), None, "dismissed: the banner goes");
+    ui.observe(&m);
+    assert!(ui.notice.is_empty(), "nothing new at the same percentage");
+    m.platform.battery.percent = Some(8);
+    assert!(ui.observe(&m), "a lower percentage redraws");
+    assert_eq!(ui.notice, "Battery low · 8%", "and shows briefly");
+    assert!(ui.notice_until.is_some());
+    m.platform.battery.level = LowBattery::ShuttingDown;
+    assert_eq!(
+        ui.battery_banner(&m).as_deref(),
+        Some("Battery low · 8%"),
+        "shutting down: it stays"
+    );
+}
+
 #[test]
 fn bluetooth_pairing_shows_progress_and_a_failure_offers_try_again() {
     let mut ui = radios();
@@ -3883,8 +4240,8 @@ fn update_download_and_scanning_show_a_sweeping_ring_without_a_made_up_percentag
     let mut m = software_update();
     m.platform.snapshot.update.phase = UpdatePhase::Downloading;
     ui.observe(&m);
-    assert!(ui.animating());
     let text = drawn_text(&ui.draw(&m, &m.library.tracks, false));
+    assert!(ui.animating(), "its frame shows the sweep");
     assert!(
         text.contains("Downloading Update") && text.contains("Connecting") && !text.contains('%'),
         "{text}"
@@ -3927,6 +4284,31 @@ fn update_download_and_scanning_show_a_sweeping_ring_without_a_made_up_percentag
     m.platform.snapshot.update.phase = UpdatePhase::UpToDate;
     ui.observe(&m);
     ui.volume_until = None;
+    assert!(!ui.animating());
+}
+
+#[test]
+fn a_scan_keeps_drawing_only_a_screen_that_shows_its_spinner() {
+    // A scan after power-on can run for minutes. Home and the lists, with no spinner on them,
+    // were drawn about 29 times a second all along; now only a frame with a ring asks for the
+    // next one.
+    let mut ui = radios();
+    ui.clock_fixed = Some(1_791_798_060);
+    let mut m = app(Screen::Home);
+    ui.observe(&m);
+    m.library.scanning = true;
+    assert!(ui.observe(&m), "the scan starting is drawn");
+    ui.draw(&m, &m.library.tracks, false);
+    assert!(!ui.observe(&m), "nothing new to draw");
+    assert!(!ui.animating(), "nothing on Home turns");
+    // The empty library's page shows the scan's ring: it turns while the scan runs.
+    m.screen = Screen::Albums;
+    m.library.tracks.clear();
+    ui.draw(&m, &[], false);
+    assert!(!ui.observe(&m));
+    assert!(ui.animating(), "the ring turns");
+    m.library.scanning = false;
+    assert!(ui.observe(&m), "the scan ending is drawn");
     assert!(!ui.animating());
 }
 
@@ -4448,6 +4830,94 @@ fn album_detail_shows_short_albums_in_seconds_and_follows_the_library() {
     assert_eq!(ui.album_detail(&m, &short[..1], &key), "1 song · 0:14");
 }
 
+/// A genre's albums are named with that genre's songs (#50), counted once for the genre: its
+/// grid and Cover Flow ask for each album they pass.
+#[test]
+fn a_genres_album_lines_are_counted_once_per_genre() {
+    let ui = radios();
+    let mut m = app(Screen::Albums);
+    for (t, genre) in m
+        .library
+        .tracks
+        .iter_mut()
+        .zip(["Jazz", "Jazz", "Rock", "Jazz"])
+    {
+        t.genre = genre.into();
+    }
+    let tracks = m.library.tracks.clone();
+    let key = |i: usize, genre: &str| format!("{}\u{1f}genre:{genre}", album_filter(&tracks[i]));
+    let (jazz_0, jazz_1, rock_0) = (key(0, "Jazz"), key(3, "Jazz"), key(2, "Rock"));
+    for (key, line) in [
+        (&jazz_0, "2 songs · 6 min"),
+        (&jazz_1, "1 song · 3 min"),
+        (&rock_0, "1 song · 3 min"),
+    ] {
+        assert_eq!(ui.album_detail(&m, &tracks, key), line, "{key}");
+        assert_eq!(views_library::album_detail(&m, &tracks, key), line, "{key}");
+    }
+    // Jazz again: a mark in its kept totals shows on its next album.
+    ui.album_detail(&m, &tracks, &jazz_0);
+    if let Some((_, _, totals)) = ui.genre_totals.borrow_mut().as_mut() {
+        for total in totals.values_mut() {
+            total.songs = 99;
+        }
+    }
+    assert_eq!(ui.album_detail(&m, &tracks, &jazz_1), "99 songs · 3 min");
+    // Another genre, and a new library, are counted again.
+    assert_eq!(ui.album_detail(&m, &tracks, &rock_0), "1 song · 3 min");
+    assert_eq!(
+        ui.album_detail(&m, &tracks.clone(), &jazz_1),
+        "1 song · 3 min"
+    );
+}
+
+/// A counted song changes Recently Played and Most Played only: an album's page keeps its rows
+/// (every counted song made each open list again, Songs a copy of all of its rows).
+#[test]
+fn a_counted_song_refreshes_only_the_lists_made_from_plays() {
+    let ui = radios();
+    let mut m = app(Screen::Album);
+    let tracks = m.library.tracks.clone();
+    m.navigation.filter = album_filter(&tracks[0]);
+    assert!(ui.rows(&m, &tracks).iter().any(|r| r.key == "track:0"));
+    // A mark in the kept rows: a page made again loses it.
+    ui.catalog.borrow_mut().rows = vec![catalog::Row::Item(Item::new("Kept", "kept"))].into();
+    m.play_stats.record(&tracks[0]);
+    let keys: Vec<String> = ui.rows(&m, &tracks).into_iter().map(|r| r.key).collect();
+    assert_eq!(
+        keys,
+        ["kept"],
+        "a counted song leaves an album's page as it was"
+    );
+    // Recently Played follows each counted song.
+    m.screen = Screen::Tracks;
+    m.navigation.filter = crate::play_options::RECENTLY_PLAYED.into();
+    let songs = |m: &AppModel| -> Vec<String> {
+        let rows = ui.rows(m, &tracks).into_iter().map(|r| r.key);
+        rows.filter(|k| k.starts_with("track:")).collect()
+    };
+    assert_eq!(songs(&m), ["track:0"]);
+    m.play_stats.record(&tracks[1]);
+    assert_eq!(songs(&m), ["track:1", "track:0"]);
+}
+
+/// Songs opened again shows the rows kept for the library, not a copy of them (120 000 rows on a
+/// full card, copied on every open).
+#[test]
+fn a_whole_library_list_opened_again_shares_its_kept_rows() {
+    let ui = radios();
+    let mut m = app(Screen::Tracks);
+    let tracks = m.library.tracks.clone();
+    let first = ui.rows(&m, &tracks);
+    let kept = ui.catalog.borrow().rows.as_ptr();
+    m.screen = Screen::Albums;
+    ui.rows(&m, &tracks);
+    m.screen = Screen::Tracks;
+    assert_eq!(ui.rows(&m, &tracks), first);
+    let shown = ui.catalog.borrow().rows.as_ptr();
+    assert_eq!(shown, kept, "the same rows, not a copy");
+}
+
 #[test]
 fn only_cover_flow_motion_asks_for_the_panel_rate() {
     let ui = radios();
@@ -4599,6 +5069,31 @@ fn the_album_grid_of_a_genre_is_titled_with_the_genre() {
     assert!(text.contains("Jazz") && !text.contains("Albums"), "{text}");
 }
 
+#[test]
+fn a_genres_all_songs_tiles_carry_no_album_line_of_the_whole_library() {
+    let ui = radios();
+    let mut m = app(Screen::Albums);
+    m.settings.album_view = reborn_core::AlbumView::Grid;
+    m.navigation.filter = "genre:Jazz".into();
+    for t in m.library.tracks.iter_mut().take(3) {
+        t.genre = "Jazz".into();
+    }
+    let tracks = m.library.tracks.clone();
+    // All Songs and Shuffle All: the genre's three songs, not the library's nine.
+    for focus in [0, 1] {
+        m.navigation.focus = focus;
+        let text = drawn_text(&ui.draw(&m, &tracks, false));
+        assert!(
+            !text.contains("9 songs") && !text.contains("30 min"),
+            "{text}"
+        );
+    }
+    // An album keeps its line.
+    m.navigation.focus = 2;
+    let text = drawn_text(&ui.draw(&m, &tracks, false));
+    assert!(text.contains("3 songs · 10 min"), "{text}");
+}
+
 fn station(name: &str, uuid: &str) -> reborn_core::RadioStation {
     reborn_core::RadioStation {
         uuid: uuid.into(),
@@ -4674,6 +5169,8 @@ fn wifi_share_is_a_page_of_library_that_stops_with_back() {
     assert_eq!(
         keys(&ui, &m),
         [
+            "home_menu",
+            "customize:browsing",
             "scan_library",
             "storage",
             "wifi_share",
@@ -4686,7 +5183,7 @@ fn wifi_share_is_a_page_of_library_that_stops_with_back() {
         (m.screen, m.navigation.filter.as_str()),
         (Screen::SettingsLibrary, crate::SHARE)
     );
-    assert_eq!(crate::screens::screen_title(&m), "Wi-Fi Share");
+    assert_eq!(crate::screens::screen_title(&m), "Library › Wi-Fi Share");
     // Without Wi-Fi the page leads there; with it, it waits for the server, then shows the address.
     ui.wifi.status = WifiStatus::Disconnected;
     assert_eq!(keys(&ui, &m), ["radio_wifi"]);
@@ -5026,6 +5523,26 @@ fn radio_countries_and_genres_open_their_station_lists() {
             name: "Austria".into()
         })
     );
+}
+
+#[test]
+fn a_country_or_genre_counts_its_stations_as_reborns_own_list_does() {
+    // A skin shows the rows' detail line: "1 station", and thousands set apart, not "1 stations".
+    let mut ui = radios();
+    ui.radio.online = true;
+    let m = app(Screen::RadioCategories);
+    let category = |name: &str, stations: u32| crate::RadioCategory {
+        id: name.into(),
+        name: name.into(),
+        stations,
+    };
+    ui.radio.categories = vec![category("Andorra", 1), category("Germany", 4210)];
+    let details: Vec<_> = ui
+        .rows(&m, &m.library.tracks)
+        .into_iter()
+        .map(|r| r.secondary)
+        .collect();
+    assert_eq!(details, ["1 station", "4\u{a0}210 stations"]);
 }
 
 #[test]
@@ -5412,7 +5929,7 @@ fn songs_are_removed_and_moved_in_their_playlist_by_place() {
         .collect();
     m.navigation.modal_focus = options.iter().position(|k| k == "ple_move").unwrap();
     ui.model_action(&mut m, Action::Select);
-    assert_eq!(ui.playlists.moving, Some((0, 0)));
+    assert_eq!(ui.playlists.moving, Some((path.clone(), 0, 0)));
     ui.model_action(&mut m, Action::WheelClockwise(1));
     ui.model_action(&mut m, Action::WheelClockwise(1));
     let keys: Vec<_> = ui
@@ -5428,7 +5945,7 @@ fn songs_are_removed_and_moved_in_their_playlist_by_place() {
     assert_eq!(
         ui.model_action(&mut m, Action::Select),
         Effect::Playlist(Box::new(PlaylistRequest::Edit {
-            path,
+            path: path.clone(),
             edit: PlaylistEdit::Move {
                 from: 0,
                 to: 2,
@@ -5439,9 +5956,199 @@ fn songs_are_removed_and_moved_in_their_playlist_by_place() {
     );
     assert_eq!(ui.playlists.moving, None);
     // Back while moving puts it back without a change.
-    ui.playlists.moving = Some((1, 3));
+    ui.playlists.moving = Some((path, 1, 3));
     assert_eq!(ui.model_action(&mut m, Action::Back), Effect::None);
     assert_eq!((ui.playlists.moving, m.screen), (None, Screen::Playlist));
+}
+
+/// Hold Select on the song in row `focus` of the playlist on screen and choose Move.
+fn start_song_move(ui: &mut Ui, m: &mut AppModel, focus: usize) {
+    m.navigation.focus = focus;
+    ui.model_action(m, Action::ContextMenu);
+    let options: Vec<_> = (ui.modal_rows_public(m, &m.library.tracks).into_iter())
+        .map(|r| r.key)
+        .collect();
+    m.navigation.modal_focus = options.iter().position(|k| k == "ple_move").unwrap();
+    ui.model_action(m, Action::Select);
+    assert!(ui.playlists.moving.is_some());
+}
+
+/// A song move belongs to its playlist's page. Leaving it with a held Play/Pause and Home from
+/// Now Playing ended nothing, and on a shorter playlist the wheel and Select then took the
+/// song's place in the old one and panicked.
+#[test]
+fn a_song_move_ends_when_now_playing_and_home_leave_its_playlist() {
+    let (mut ui, mut m) = playlists_app();
+    select_key(&mut ui, &mut m, "playlist:2");
+    assert_eq!(m.navigation.filter, "/data/music/Playlists/Road Trip.m3u8");
+    // Road Trip's last song starts moving.
+    start_song_move(&mut ui, &mut m, 5);
+    ui.model_action(&mut m, Action::ShowNowPlaying);
+    assert_eq!(m.screen, Screen::NowPlaying);
+    ui.model_action(&mut m, Action::Home);
+    select_key(&mut ui, &mut m, "playlists");
+    // Favorites holds one song.
+    select_key(&mut ui, &mut m, "playlist:0");
+    assert_eq!(m.navigation.filter, "/data/music/Playlists/Favorites.m3u8");
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    let effect = ui.model_action(&mut m, Action::Select);
+    assert!(!matches!(effect, Effect::Playlist(_)), "{effect:?}");
+    assert!(ui.playlists.moving.is_none());
+}
+
+/// A button's command leaves the page too, and on a longer playlist the move kept rewrote that
+/// playlist's file with one of its own songs moved.
+#[test]
+fn a_song_move_ends_when_a_button_leaves_its_playlist() {
+    let (mut ui, mut m) = playlists_app();
+    let mix = "/data/music/Playlists/Mix.m3u8";
+    let songs = [
+        "../album0/song0.flac",
+        "../album0/song1.flac",
+        "../album0/song2.flac",
+        "../album1/song3.flac",
+        "../album1/song4.flac",
+        "../album1/song5.flac",
+    ];
+    ui.playlists.replace(playlist(mix, &songs));
+    let open = |ui: &mut Ui, m: &mut AppModel, path: &str| {
+        let i = (ui.playlists.lists.iter())
+            .position(|p| p.path == std::path::Path::new(path))
+            .unwrap();
+        select_key(ui, m, &format!("playlist:{i}"));
+        assert_eq!(
+            (m.screen, m.navigation.filter.as_str()),
+            (Screen::Playlist, path)
+        );
+    };
+    open(&mut ui, &mut m, "/data/music/Playlists/Road Trip.m3u8");
+    start_song_move(&mut ui, &mut m, 5);
+    let command = reborn_core::buttons::Command::OpenPlaylists;
+    ui.model_action(&mut m, Action::Command(command));
+    assert_eq!(m.screen, Screen::Playlists);
+    open(&mut ui, &mut m, mix);
+    ui.model_action(&mut m, Action::WheelClockwise(1));
+    let tracks = m.library.tracks.clone();
+    let moving = ui
+        .rows(&m, &tracks)
+        .into_iter()
+        .find(|r| r.secondary == "Moving");
+    let effect = ui.model_action(&mut m, Action::Select);
+    assert!(!matches!(effect, Effect::Playlist(_)), "{effect:?}");
+    assert_eq!(moving, None, "no song of Mix is moving");
+}
+
+/// The file read again without the moving song (copied over from a computer) ends the move;
+/// Select took the song's old place and panicked.
+#[test]
+fn a_song_move_ends_when_its_file_is_read_again_without_the_song() {
+    let (mut ui, mut m) = playlists_app();
+    let road = "/data/music/Playlists/Road Trip.m3u8";
+    select_key(&mut ui, &mut m, "playlist:2");
+    start_song_move(&mut ui, &mut m, 5);
+    ui.playlists.replace(playlist(
+        road,
+        &["../album0/song1.flac", "../album0/song2.flac"],
+    ));
+    ui.model_action(&mut m, Action::WheelCounterClockwise(1));
+    let effect = ui.model_action(&mut m, Action::Select);
+    assert!(!matches!(effect, Effect::Playlist(_)), "{effect:?}");
+    assert!(ui.playlists.moving.is_none());
+}
+
+/// Each detent of a song move carries the song through the rows already built (every row of
+/// the playlist was built again for each detent), and the rows are the ones a fresh build gives.
+#[test]
+fn a_moving_song_is_carried_through_the_rows_already_built() {
+    let (mut ui, mut m) = playlists_app();
+    select_key(&mut ui, &mut m, "playlist:2");
+    // The rows lent out: the same buffer while nothing builds them again. The actions lend
+    // them for the same library, `m.library.tracks`.
+    let lent =
+        |ui: &Ui, m: &AppModel| ui.with_playlist_rows(m, &m.library.tracks, |rows| rows.as_ptr());
+    start_song_move(&mut ui, &mut m, 2);
+    let mut built = lent(&ui, &m);
+    for action in [
+        Action::WheelClockwise(1),
+        Action::WheelClockwise(1),
+        Action::WheelClockwise(5),
+        Action::WheelCounterClockwise(1),
+        Action::WheelCounterClockwise(9),
+        Action::WheelClockwise(2),
+    ] {
+        ui.model_action(&mut m, action);
+        assert_eq!(
+            lent(&ui, &m),
+            built,
+            "{action:?}: the rows were built again"
+        );
+        let carried = ui.rows(&m, &m.library.tracks);
+        ui.playlist_rows_cache.replace(None);
+        assert_eq!(ui.rows(&m, &m.library.tracks), carried, "{action:?}");
+        built = lent(&ui, &m);
+    }
+    let keys: Vec<_> = (ui.rows(&m, &m.library.tracks).into_iter())
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(
+        &keys[2..],
+        ["pl_entry:1", "pl_entry:2", "pl_entry:0", "pl_entry:3"]
+    );
+}
+
+/// A scan that ends while a new playlist's name is typed publishes the library again, and a
+/// file added before the chosen songs moves their places by one. The playlist was made of the
+/// songs now at the old places.
+#[test]
+fn a_new_playlist_keeps_its_songs_when_the_library_changes_while_naming_it() {
+    use reborn_core::PlaylistRequest;
+    let scanned = || {
+        let mut tracks = library();
+        let new = Track {
+            id: 100,
+            title: "New Song".into(),
+            path: "/data/music/album0/new.flac".into(),
+            filename: "new.flac".into(),
+            ..tracks[0].clone()
+        };
+        tracks.insert(0, new);
+        tracks
+    };
+    let name = |ui: &mut Ui, m: &mut AppModel| {
+        assert!(ui.keyboard.is_some());
+        m.library.tracks = scanned();
+        ui.keyboard.as_mut().unwrap().text = "Late Night".into();
+        ui.model_action(m, Action::ContextMenu)
+    };
+    let create = |tracks: Vec<usize>| {
+        Effect::Playlist(Box::new(PlaylistRequest::Create {
+            name: "Late Night".into(),
+            tracks,
+        }))
+    };
+    // New Playlist… in the picker, for songs 5 and 7.
+    let (mut ui, mut m) = playlists_app();
+    m.screen = Screen::Tracks;
+    m.navigation.filter.clear();
+    ui.open_picker(&mut m, vec![5, 7]);
+    m.navigation.modal_focus = 0;
+    ui.model_action(&mut m, Action::Select);
+    let picked = name(&mut ui, &mut m);
+    // Save Up Next as Playlist…: the queue is songs 0 to 8.
+    let (mut ui, mut m) = playlists_app();
+    m.screen = Screen::Queue;
+    m.navigation.focus = 0;
+    ui.model_action(&mut m, Action::ContextMenu);
+    let options: Vec<_> = (ui.modal_rows_public(&m, &m.library.tracks).into_iter())
+        .map(|r| r.key)
+        .collect();
+    m.navigation.modal_focus = options.iter().position(|k| k == "save_queue").unwrap();
+    ui.model_action(&mut m, Action::Select);
+    let saved = name(&mut ui, &mut m);
+    assert_eq!(
+        (picked, saved),
+        (create(vec![6, 8]), create((1..10).collect()))
+    );
 }
 
 #[test]
@@ -5527,6 +6234,66 @@ fn add_to_playlist_from_a_song_new_playlist_and_the_favorites_heart() {
         ui.toggle_favorite_track(&m, &tracks, 5),
         Effect::Playlist(request) if matches!(*request, PlaylistRequest::Edit { edit: PlaylistEdit::Append(_), .. })
     ));
+}
+
+#[test]
+fn now_playing_knows_the_song_playing_by_its_id_and_its_source() {
+    use reborn_core::{playlist::PlaylistEdit, PlaylistRequest};
+    // The heart, a skin's `favorite` and the rows of the menu ask on every Now Playing frame
+    // where the song playing stands in the library: one answer, kept per song and library.
+    // The same id under another source (a card read under an earlier id) is another song,
+    // for the menu's heart too.
+    let (mut ui, mut m) = playlists_app();
+    let mut other = m.library.tracks[7].clone();
+    other.source_id = "sd-old".into();
+    other.path = "/media/sd/album2/song7.flac".into();
+    other.online = false;
+    m.library.tracks.insert(0, other);
+    let queue = vec![m.library.tracks[8].clone(), m.library.tracks[6].clone()];
+    m.replace_queue(queue, 0).unwrap();
+    m.screen = Screen::NowPlaying;
+    let mut tracks = m.library.tracks.clone();
+    let heart = |ui: &Ui, m: &AppModel, tracks: &[Track]| {
+        ui.draw(m, tracks, false)
+            .iter()
+            .any(|q| q.color == 0xFF5A7AFF)
+    };
+    assert!(heart(&ui, &m, &tracks), "song 7 is in Favorites");
+    // The menu's heart says so, and takes this song out, not the other copy.
+    ui.action(&mut m, &tracks, Action::Select);
+    let rows = ui.modal_rows_public(&m, &tracks);
+    m.navigation.modal_focus = rows.iter().position(|r| r.key == "fav_toggle").unwrap();
+    assert_eq!(
+        rows[m.navigation.modal_focus].label,
+        "Remove from Favorites"
+    );
+    assert_eq!(
+        ui.action(&mut m, &tracks, Action::Select),
+        Effect::Playlist(Box::new(PlaylistRequest::Edit {
+            path: "/data/music/Playlists/Favorites.m3u8".into(),
+            edit: PlaylistEdit::RemoveLocations(vec!["../album2/song7.flac".into()]),
+            create: true,
+        }))
+    );
+    m.queue_position = 1;
+    assert!(
+        !heart(&ui, &m, &tracks),
+        "the next song is not in Favorites"
+    );
+    // The library changed where it lies (the app never does that: it publishes a new one).
+    // The frame keeps the place it found, so it did not search the library again.
+    m.queue_position = 0;
+    assert!(heart(&ui, &m, &tracks));
+    tracks[8].id = 99;
+    assert!(
+        heart(&ui, &m, &tracks),
+        "searched once per song and library"
+    );
+    ui.invalidate_catalog();
+    assert!(!heart(&ui, &m, &tracks));
+    // A library published again in another order: the song is found where it now stands.
+    let moved: Vec<Track> = m.library.tracks.iter().rev().cloned().collect();
+    assert!(heart(&ui, &m, &moved));
 }
 
 #[test]
@@ -5784,6 +6551,28 @@ fn motion_waves_while_playing_slides_screens_and_glides_focus() {
 }
 
 #[test]
+fn the_screen_kept_for_a_slide_reuses_its_buffer() {
+    // The last frame is kept for a slide on every redraw, while the screen changes only now and
+    // then: Now Playing's 500-800 quads were copied into a new buffer 29 times a second.
+    let ui = Ui {
+        ui_motion: true,
+        ..radios()
+    };
+    let m = app(Screen::Tracks);
+    let quad = reborn_graphics::Quad::rect(0., 0., 1., 1., theme::color::TEXT);
+    ui.slide_screens(&m, vec![quad.clone(); 100]);
+    assert_eq!(ui.slide_screens(&m, vec![quad; 10]).len(), 10);
+    let seen = ui.seen.borrow();
+    let kept = &seen.as_ref().unwrap().3;
+    assert_eq!(kept.len(), 10, "the last frame is kept");
+    assert!(
+        kept.capacity() >= 100,
+        "in the same buffer: {}",
+        kept.capacity()
+    );
+}
+
+#[test]
 fn the_shown_position_runs_on_for_a_track_without_a_length() {
     // A stream has no duration (0): the position moved on from the last
     // report was clamped to 1 ms, so the elapsed time sat at 0:00.
@@ -5894,8 +6683,8 @@ fn lastfm_settings_follow_the_account_and_the_sign_in() {
     assert_eq!(row(&ui, &m).secondary, "Off");
     m.settings.scrobble_log = true;
     assert_eq!(row(&ui, &m).secondary, "Log file");
-    // Library includes Wi-Fi Share and Audiobookshelf alongside the existing settings.
-    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 5);
+    // Library includes Audiobookshelf alongside the other settings.
+    assert_eq!(ui.rows(&m, &m.library.tracks).len(), 7);
     assert_eq!(select_key(&mut ui, &mut m, "lastfm"), Effect::None);
     assert_eq!(m.screen, Screen::LastFm);
     // A build without the app key: the log still works.
@@ -6324,7 +7113,10 @@ fn without_an_uploader_reports_are_saved_to_the_chosen_storage() {
         .map(|r| r.label)
         .collect();
     assert_eq!(labels, ["Internal Storage", "SD Card"]);
-    assert_eq!(crate::screens::screen_title(&m), "Save Report");
+    assert_eq!(
+        crate::screens::screen_title(&m),
+        "Error Reports › Save Report"
+    );
     assert_eq!(
         select_key(&mut ui, &mut m, "report_dest:sd"),
         Effect::Platform(PlatformTask::ReportSave(ReportDestination::Sd))
@@ -6769,6 +7561,49 @@ fn up_next_opens_on_the_song_playing_with_history_above_and_its_parts_named() {
     assert_eq!(m.screen, Screen::NowPlaying);
 }
 
+/// Save Up Next as Playlist names each queued song by its place in the library, in the queue's
+/// order (found in the index Up Next keeps, not by a pass over the library for each song).
+#[test]
+fn up_next_saved_as_a_playlist_holds_its_songs_in_order() {
+    use reborn_core::PlaylistRequest;
+    let mut ui = radios();
+    let mut m = app(Screen::Queue);
+    let tracks = m.library.tracks.clone();
+    let queue = [4, 2, 7].map(|i| tracks[i].clone()).to_vec();
+    m.replace_queue(queue, 0).unwrap();
+    m.navigation.focus = 0;
+    assert_eq!(menu_select(&mut ui, &mut m, "save_queue"), Effect::None);
+    ui.keyboard.as_mut().unwrap().text = "Road Trip".into();
+    assert_eq!(
+        ui.model_action(&mut m, Action::ContextMenu),
+        Effect::Playlist(Box::new(PlaylistRequest::Create {
+            name: "Road Trip".into(),
+            tracks: vec![4, 2, 7]
+        }))
+    );
+}
+
+#[test]
+fn a_button_set_to_up_next_opens_it_on_the_song_playing() {
+    use reborn_core::buttons::Command;
+    let mut ui = radios();
+    let mut m = app(Screen::Home);
+    let tracks = m.library.tracks.clone();
+    m.step(1);
+    m.step(1); // Song 2 plays
+    m.note_played(&tracks[0]);
+    m.note_played(&tracks[1]);
+    assert_eq!(
+        ui.model_action(&mut m, Action::Command(Command::Queue)),
+        Effect::None
+    );
+    assert_eq!(m.screen, Screen::Queue);
+    // The history heading, the two songs played, then the song playing.
+    let rows = ui.rows(&m, &tracks);
+    assert_eq!(rows[m.navigation.focus].label, "Song 2");
+    assert_eq!(m.navigation.focus, 3);
+}
+
 #[test]
 fn up_from_the_first_song_under_a_heading_wraps_when_lists_wrap_everywhere() {
     let mut ui = radios();
@@ -6969,6 +7804,33 @@ fn albums_artists_genres_and_search_results_queue_as_a_whole() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// The search's Play All menu for `filter`: its title and song count.
+fn search_play_all_subject(ui: &Ui, m: &mut AppModel, filter: &str) -> (String, String) {
+    m.navigation.filter = filter.into();
+    ui.menu_subject(m, &m.library.tracks, catalog::SEARCH_PLAY_ALL)
+        .unwrap()
+}
+
+#[test]
+fn the_search_play_all_menu_counts_this_search_not_the_last() {
+    let ui = radios();
+    let mut m = app(Screen::Search);
+    m.library.tracks[0].title = "Rain".into();
+    m.library.tracks[1].title = "Rain Again".into();
+    let song = search_play_all_subject(&ui, &mut m, "song");
+    assert_eq!(song.1, "7 songs");
+    let rain = search_play_all_subject(&ui, &mut m, "rain");
+    assert_eq!(rain.1, "2 songs");
+}
+
+#[test]
+fn the_search_play_all_menu_on_see_all_is_named_after_what_was_typed() {
+    let ui = radios();
+    let mut m = app(Screen::Search);
+    let (title, _) = search_play_all_subject(&ui, &mut m, "song\u{1f}songs");
+    assert_eq!(title, "Search “song”");
 }
 
 /// A menu's labels; the menu closes again.
@@ -7606,6 +8468,24 @@ fn playlists_are_found_by_name_and_open_or_play_from_the_results() {
     assert_eq!(
         (m.screen, m.navigation.filter.as_str()),
         (Screen::Search, "road")
+    );
+}
+
+#[test]
+fn the_search_preview_calls_a_playlist_a_playlist() {
+    let (ui, mut m) = playlists_app();
+    let tracks = m.library.tracks.clone();
+    m.screen = Screen::Search;
+    m.navigation.filter = "road".into();
+    let preview = ui.search_preview(&m, &tracks, 3);
+    let road = preview
+        .iter()
+        .find(|r| r.key.starts_with("playlist:"))
+        .unwrap();
+    assert!(
+        road.secondary.starts_with("Playlist · "),
+        "{}",
+        road.secondary
     );
 }
 
@@ -8611,7 +9491,7 @@ fn home_menu_moves_a_place_and_home_follows_its_order() {
     };
     assert_eq!(order.last().map(String::as_str), Some("music"));
     m.settings.home_order = order;
-    let home: Vec<_> = crate::pages::home_rows(&m.settings, &[])
+    let home: Vec<_> = crate::pages::home_rows(&m.settings, (false, false))
         .into_iter()
         .map(|r| r.key)
         .collect();
@@ -8780,10 +9660,10 @@ fn library_settings_say_which_audio_the_scan_left_out() {
     use reborn_core::ScanSummary;
     let ui = radios();
     let mut m = app(Screen::SettingsLibrary);
-    // Nothing left out (or no scan yet): no line.
+    // Nothing left out (or no scan yet): the line says what the row in focus does.
     assert_eq!(
         crate::pages::page(&ui, &m, &m.library.tracks.clone()).status,
-        None
+        crate::settings_help::hint("home_menu").map(str::to_owned)
     );
     m.library.last_scan = Some(ScanSummary {
         discovered: 89,
@@ -8799,7 +9679,7 @@ fn library_settings_say_which_audio_the_scan_left_out() {
     m.library.scanning = true;
     assert_eq!(
         crate::pages::page(&ui, &m, &m.library.tracks.clone()).status,
-        None
+        crate::settings_help::hint("home_menu").map(str::to_owned)
     );
     // One file, and more than three types.
     let one = [("mpc".to_owned(), 1)].into();
@@ -9016,7 +9896,8 @@ fn films_have_their_own_place_and_never_stand_among_the_songs() {
     assert_eq!(rows[0].secondary, "2 min");
     // Select plays the film at once and shows it, with the other films as
     // its collection in the list's order: Next is the film below (#128).
-    let mut tracks = tracks;
+    // A second film comes with a new library, as a scan publishes it.
+    let mut tracks = tracks.clone();
     tracks[2].codec = "h264/aac".into();
     tracks[2].title = "Arrival".into();
     m.library.tracks = tracks.clone();
@@ -9037,6 +9918,37 @@ fn films_have_their_own_place_and_never_stand_among_the_songs() {
     assert!(!ui.rows(&songs, &tracks).iter().any(|r| r.key == "track:0"));
 }
 
+/// The Videos list is made once per library: each count and window of a frame read it, and
+/// making it sorts every film by title.
+#[test]
+fn the_videos_list_is_kept_until_the_library_changes() {
+    let ui = radios();
+    let mut m = app(Screen::Videos);
+    for t in &mut m.library.tracks[..2] {
+        t.codec = "h264/aac".into();
+    }
+    let tracks = m.library.tracks.clone();
+    assert_eq!(ui.row_count(&m, &tracks), 2);
+    // A mark in the kept rows: rows made again would lose it.
+    if let Some((_, rows)) = ui.video_rows.borrow_mut().as_mut() {
+        rows[0].label = "Kept".into();
+    }
+    let label = |rows: Vec<Item>| rows.first().map(|r| r.label.clone());
+    assert_eq!(
+        label(ui.visible_rows(&m, &tracks, 0, 2)).as_deref(),
+        Some("Kept")
+    );
+    assert_eq!(
+        ui.row_at(&m, &tracks, 0).map(|r| r.label).as_deref(),
+        Some("Kept")
+    );
+    assert_eq!(label(ui.rows(&m, &tracks)).as_deref(), Some("Kept"));
+    // A new library: its own rows.
+    let tracks = tracks.clone();
+    assert_eq!(label(ui.rows(&m, &tracks)).as_deref(), Some("Song 0"));
+    assert_eq!(ui.row_count(&m, &tracks), 2);
+}
+
 #[test]
 fn a_song_opened_again_after_a_seek_keeps_its_quality_tag() {
     use crate::views_playing::{quality_label, starting};
@@ -9053,24 +9965,22 @@ fn a_song_opened_again_after_a_seek_keeps_its_quality_tag() {
 }
 
 #[test]
-fn battery_saver_is_a_picker_of_display() {
+fn battery_saver_is_a_picker_of_battery() {
+    // Settings v2: Battery Saver lives on Battery (the picker keeps its Display filter, so a
+    // session saved there reads in older versions).
     let mut ui = radios();
-    let mut m = app(Screen::SettingsDisplay);
-    m.platform.brightness_available = true;
+    let mut m = app(Screen::Battery);
     let keys = |ui: &Ui, m: &AppModel| -> Vec<String> {
         let rows = ui.rows(m, &m.library.tracks);
         rows.into_iter().map(|r| r.key).collect()
     };
-    assert_eq!(
-        keys(&ui, &m),
-        ["brightness", "screen_timeout", "battery_saver"]
-    );
+    assert_eq!(keys(&ui, &m), ["battery_saver"]);
     assert_eq!(select_key(&mut ui, &mut m, "battery_saver"), Effect::None);
     assert_eq!(
         (m.screen, m.navigation.filter.as_str()),
         (Screen::SettingsDisplay, crate::BATTERY_SAVER)
     );
-    assert_eq!(crate::screens::screen_title(&m), "Battery Saver");
+    assert_eq!(crate::screens::screen_title(&m), "Battery › Battery Saver");
     assert_eq!(
         keys(&ui, &m),
         ["saver_set:off", "saver_set:automatic", "saver_set:on"]
@@ -9079,11 +9989,12 @@ fn battery_saver_is_a_picker_of_display() {
         select_key(&mut ui, &mut m, "saver_set:on"),
         Effect::SetBatterySaver(reborn_core::BatterySaver::On)
     );
-    // At 15 % that has turned itself on says so on Display.
+    // At 15 % that has turned itself on says so on Battery.
+    m.screen = Screen::Battery;
     m.navigation.filter.clear();
     m.platform.battery.percent = Some(12);
     m.platform.battery.charging = reborn_core::platform::ChargingState::OnBattery;
     m.platform.battery.cable = false;
     let page = crate::pages::page(&ui, &m, &m.library.tracks.clone());
-    assert_eq!(page.rows[2].secondary, "On now");
+    assert_eq!(page.rows[0].secondary, "On now");
 }

@@ -165,10 +165,9 @@ impl Ui {
         if let Some(effect) = self.list_mode_input(m, tracks, action) {
             return effect;
         }
-        if m.screen == Screen::Playlist && m.navigation.modal.is_none() {
-            if let Some(effect) = self.moving_action(m, tracks, action) {
-                return effect;
-            }
+        // A playlist's song moving with the wheel (it ends when its page is left).
+        if let Some(effect) = self.moving_action(m, tracks, action) {
+            return effect;
         }
         match action {
             Action::Home => {
@@ -226,7 +225,13 @@ impl Ui {
                     Self::home(m);
                     Effect::None
                 }
-                s if Self::is_catalog(s) && !m.library.scanning => Effect::ScanLibrary,
+                // Select presses the button the empty list shows. Nothing Played
+                // Yet, no readable storage and a scan running show none.
+                s if Self::is_catalog(s)
+                    && views_library::empty_copy(m).2 == Some(views_library::SCAN_FOR_MUSIC) =>
+                {
+                    Effect::ScanLibrary
+                }
                 _ => Effect::None,
             };
         }
@@ -260,6 +265,10 @@ impl Ui {
         else {
             return;
         };
+        // Settings v2: holding Select on a setting explains it.
+        if self.open_more(m, &row.label, &row.key) {
+            return;
+        }
         m.navigation.context_target = Some(m.navigation.focus);
         m.navigation.context_key = Some(row.key);
         if self.context_rows(m, tracks).is_empty() {
@@ -533,6 +542,7 @@ impl Ui {
             return Effect::None;
         }
         if key.starts_with("value:") {
+            self.more_about = None;
             Self::go(m, Screen::ValueDetail, key.trim_start_matches("value:"));
             return Effect::None;
         }

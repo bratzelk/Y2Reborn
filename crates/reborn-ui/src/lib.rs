@@ -42,6 +42,7 @@ mod screens;
 mod search;
 mod search_flow;
 mod selects;
+mod settings_help;
 pub mod skin;
 mod storage_use;
 mod text;
@@ -107,6 +108,16 @@ type DetailCache = Option<((usize, usize), String, String)>;
 type GroupCount = Option<((usize, usize), String, usize)>;
 /// Songs and milliseconds per (album artist, album), for a library.
 type AlbumTotals = Option<((usize, usize), HashMap<(String, String), AlbumTotal>)>;
+/// The same of one genre's songs only, for a library and genre.
+type GenreTotals = Option<(
+    (usize, usize),
+    String,
+    HashMap<(String, String), AlbumTotal>,
+)>;
+/// Library stamp and whether it holds a book and a film on the player.
+type ShelvesCache = Option<((usize, usize), (bool, bool))>;
+/// Library stamp, the playing song's id and source, and its library index.
+type PlayingIndex = Option<((usize, usize), i64, String, Option<usize>)>;
 
 /// One album's songs, length and year (the earliest of its songs'; 0 unknown), counted once.
 #[derive(Clone, Copy, Debug, Default)]
@@ -530,11 +541,17 @@ pub struct Ui {
     last_step: Option<Instant>,
     /// The library's audiobooks, kept until the library changes.
     books: RefCell<Option<views_books::BookCache>>,
+    /// The settings row a "more about" page explains (hold Select on it; Settings v2), for its
+    /// Restore Default. Not saved: a restored session shows the text without the button.
+    pub(crate) more_about: Option<String>,
     /// Customize > Buttons: the draft, the trial after Save, a refused save's reason.
     buttons: buttons_page::ButtonsUi,
     /// The Audiobooks rows, kept until the library, a book's progress, the chapters known or the
     /// playing book change (Y2Reborn #27: rebuilt several times a frame they made the list crawl).
     book_rows: RefCell<Option<views_books::BookRowsCache>>,
+    /// The Videos rows, kept until the library changes: made with every film sorted by title,
+    /// they were made again for each count and window, three times a frame while the list glides.
+    video_rows: RefCell<Option<views_videos::RowsCache>>,
     /// The playing film's picture and subtitle, as the app last uploaded them.
     pub video: views_videos::VideoPicture,
     /// A film's title and time line show until this moment (a button was pressed).
@@ -548,6 +565,13 @@ pub struct Ui {
     /// Station logos the last frame wanted: thumbnail key and logo address.
     wanted_logos: RefCell<Vec<(u64, String)>>,
     counts: RefCell<CountsCache>,
+    /// Whether the library holds a book and a film, looked for once per library: Home asks on
+    /// every frame while the playing wave moves, and finding out reads every song of a library
+    /// with neither.
+    shelves: std::cell::Cell<ShelvesCache>,
+    /// The playing song's library index, looked for once per song and library: Now Playing
+    /// asks on every frame (its heart, a skin's `favorite`, the rows of its menu).
+    playing_index: RefCell<PlayingIndex>,
     storage_use: RefCell<KindsCache>,
     /// A dialog the player raises by itself (Bluetooth failure, low battery).
     pub alert: Option<Alert>,
@@ -598,8 +622,15 @@ pub struct Ui {
     /// the new song in and pulses the button (Beta 7.2).
     np_seen: std::cell::Cell<Option<(i64, bool)>>,
     battery_acked: u8,
-    /// Something on screen sweeps with time (a spinner), so keep redrawing.
+    /// The battery percentage last seen: once the critical alert is dismissed, each step down
+    /// shows "Battery low" briefly instead of a banner that never leaves (Y2Reborn #238).
+    battery_seen: Option<u8>,
+    /// Work that shows a spinner runs (a scan, a Bluetooth request, a download).
     spinning: bool,
+    /// The frame last drawn shows a spinner: it asked `spin_phase` or `download_fill`. While
+    /// `spinning`, only such a frame asks for the next; Home or a list on screen during a scan
+    /// is no longer drawn again about 29 times a second.
+    spinner_drawn: std::cell::Cell<bool>,
     /// The update's download or check is on screen (Beta 7.6): its bar,
     /// sweep and count run at the panel's full frame rate, like motion.
     download_shown: bool,
@@ -633,6 +664,10 @@ pub struct Ui {
     /// Every album's songs and length, counted once per library: Cover
     /// Flow names each album it passes (Beta 8.39).
     album_totals: RefCell<AlbumTotals>,
+    /// A genre's albums counted with that genre's songs (#50), once per library and genre: its
+    /// grid and Cover Flow name each album they pass, and counted alone each took a pass over the
+    /// library.
+    genre_totals: RefCell<GenreTotals>,
     /// The song count a group's menu shows, for (library, group).
     group_count: RefCell<GroupCount>,
     /// How far `prewarm` got, for which library.

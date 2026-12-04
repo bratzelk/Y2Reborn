@@ -76,9 +76,14 @@ impl Ui {
             Screen::Playlists | Screen::Playlist => self.playlist_rows(m, tracks),
             Screen::Audiobooks => self.with_book_rows(m, tracks, <[Item]>::to_vec),
             Screen::Book => views_books::page_rows(self, m, tracks),
-            Screen::Videos => views_videos::rows(tracks),
+            Screen::Videos => self.with_video_rows(tracks, <[Item]>::to_vec),
             Screen::Diagnostics => diagnostics::root(m),
             Screen::DiagnosticSection => diagnostics::section_rows(m, &m.navigation.filter),
+            // A "more about" page offers the way back to how the setting came (Settings v2).
+            Screen::ValueDetail if self.restorable(m).is_some() => vec![
+                Item::new("Restore Default", "more_restore"),
+                Item::new("Back", "back"),
+            ],
             Screen::ValueDetail => vec![Item::new("Back", "back")],
             Screen::TextEntry | Screen::Pairing => vec![],
             _ => pages::page(self, m, tracks).rows,
@@ -93,8 +98,13 @@ impl Ui {
             .iter()
             .find_map(|row| row.track().and_then(|i| tracks.get(i)))
     }
+    /// The library was published again or a source came or went (the app calls this then).
+    /// Home's shelves and the playing song's index are looked for again too: a new library can
+    /// land where the old one lay, with as many songs, and so carry the same stamp.
     pub fn invalidate_catalog(&self) {
         self.catalog.borrow_mut().clear();
+        self.shelves.set(None);
+        *self.playing_index.borrow_mut() = None;
     }
     /// The catalog for this screen, with the playlists the search looks
     /// through as Playlists lists them (refreshed when they change).
@@ -150,6 +160,8 @@ impl Ui {
             self.with_playlist_rows(m, tracks, <[Item]>::len)
         } else if m.screen == Screen::Audiobooks {
             self.with_book_rows(m, tracks, <[Item]>::len)
+        } else if m.screen == Screen::Videos {
+            self.with_video_rows(tracks, <[Item]>::len)
         } else {
             self.rows(m, tracks).len()
         }
@@ -206,6 +218,8 @@ impl Ui {
             self.with_playlist_rows(m, tracks, |rows| rows.get(index).cloned())
         } else if m.screen == Screen::Audiobooks {
             self.with_book_rows(m, tracks, |rows| rows.get(index).cloned())
+        } else if m.screen == Screen::Videos {
+            self.with_video_rows(tracks, |rows| rows.get(index).cloned())
         } else {
             self.rows(m, tracks).get(index).cloned()
         }
@@ -227,6 +241,10 @@ impl Ui {
             })
         } else if m.screen == Screen::Audiobooks {
             self.with_book_rows(m, tracks, |rows| {
+                rows.iter().skip(offset).take(count).cloned().collect()
+            })
+        } else if m.screen == Screen::Videos {
+            self.with_video_rows(tracks, |rows| {
                 rows.iter().skip(offset).take(count).cloned().collect()
             })
         } else {
